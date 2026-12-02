@@ -1,0 +1,101 @@
+openapi: 3.1.0
+info:
+  title: Hotel Booking API
+  version: 1.0.0
+  description: API for room availability and reservation lifecycle.
+servers:
+  - url: http://localhost:5080
+paths:
+  /rooms/availability:
+    get:
+      summary: Search available rooms
+      parameters:
+        - in: query
+          name: checkIn
+          required: true
+          schema: { type: string, format: date }
+        - in: query
+          name: checkOut
+          required: true
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Available rooms
+        "400":
+          $ref: "#/components/responses/InvalidDates"
+  /reservations:
+    post:
+      summary: Create a reservation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [guestName, email, room, checkIn, checkOut]
+              properties:
+                guestName: { type: string }
+                email: { type: string, format: email }
+                room: { type: string }
+                checkIn: { type: string, format: date }
+                checkOut: { type: string, format: date }
+      responses:
+        "201":
+          description: Reservation created
+        "400":
+          $ref: "#/components/responses/InvalidDates"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Unavailable"
+  /reservations/{reservation_id}:
+    delete:
+      summary: Cancel a reservation
+      parameters:
+        - in: path
+          name: reservation_id
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: Reservation cancelled
+        "404":
+          $ref: "#/components/responses/NotFound"
+components:
+  responses:
+    InvalidDates:
+      description: Check-out must be after check-in
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unavailable:
+      description: Room is unavailable for requested dates
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationError:
+      description: Request payload validation failed
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type: { type: string }
+        title:
+          type: string
+          enum: [InvalidDates, Unavailable, NotFound, ValidationError, InternalError]
+        status: { type: integer }
+        detail: { type: string }

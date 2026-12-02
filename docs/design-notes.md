@@ -31,3 +31,32 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 - Architecture: 3 ta contract KEPT (jami 11 ta yashil tekshiruv).
 - Demo: P04 dagi o‘sha 9 qator.
 - Race: double booking hanuz takrorlanadi; uni P09 hal qiladi.
+
+
+# P07 design notes
+
+## API decisions
+
+- `hotel_booking/api.py` is the HTTP adapter. It translates HTTP payloads into `Guest` and `DateRange`, then calls the existing `BookingService`.
+- API routes depend on a Unit of Work provider. They do not construct database stores.
+- Problem responses use `application/problem+json` with stable titles such as `InvalidDates`, `Unavailable`, and `NotFound`.
+- `/openapi.yaml` serves the checked-in API contract.
+
+## Persistence decisions
+
+- PostgreSQL is the source of truth for room catalog and reservation records.
+- `PostgresRoomCatalog` belongs to Rooms; `PostgresReservationStore` belongs to Reservations.
+- `main.py` is the composition root and selects PostgreSQL implementations for the API, while `--demo` and `--race` continue to use in-memory implementations.
+- `save_changes()` commits the Unit of Work after a successful request.
+
+## Tests
+
+- 8 existing behavior tests remain.
+- 3 import-linter architecture contracts remain.
+- 4 API integration tests cover search, booking/conflict, invalid dates, and cancellation/not-found.
+
+## After
+
+- API and PostgreSQL wiring are added without changing the four bounded-context public contracts.
+- The race demonstration remains intentionally reproducible; atomicity is scheduled for P09.
+- P08 should measure search latency before deciding whether Redis caching is worthwhile.
