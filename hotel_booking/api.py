@@ -2,22 +2,69 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from datetime import date
+from threading import Lock
 from typing import Callable
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
 
-from hotel_booking.reservations import BookingService, DateRange, Guest
+from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.reservations import (
+    BookingService, DateRange, Guest, Reservation, ReservationStore,
+)
 from hotel_booking.rooms import Room
 
 
-class ReservationRequest(BaseModel):
-    guestName: str
-    email: str
-    room: str
-    checkIn: date
-    checkOut: date
+class Stats:
+    """Thread-safe counters for availability and reservation-store activity."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._values = {
+            "searches": 0,
+            "databaseQueries": 0,
+            "cacheHits": 0,
+            "cacheMisses": 0,
+        }
+
+    def increment(self, name: str, amount: int = 1) -> None:
+        with self._lock:
+            self._values[name] += amount
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._values)
+
+
+class CountingReservationStore:
+    """Decorates a ReservationStore and counts each delegated store operation."""
+
+    def __init__(self, wrapped: ReservationStore, stats: Stats) -> None:
+        self._wrapped = wrapped
+        self._stats = stats
+
+    def _count(self):
+        self._stats.increment("databaseQueries")
+
+    def count(self) -> int:
+        self._count()
+        return self._wrapped.count()
+
+    def has_overlap(self, room: Room, stay: DateRange) -> bool:
+        self._count()
+        return self._wrapped.has_overlap(room, stay)
+
+    def save(self, reservation: Reservation) -> None:
+        self._count()
+        self._wrapped.save(reservation)
+
+    def find(self, reservation_id: str) -> Reservation | None:
+        self._count()
+        return self._wrapped.find(reservation_id)
+
+    def count_confirmed(self, room: Room, stay: DateRange) -> int:
+        self._count()
+        return self._wrapped.count_confirmed(room, stay)
 
 
 def _problem(status: int, title: str, detail: str) -> JSONResponse:
@@ -36,45 +83,79 @@ def _problem(status: int, title: str, detail: str) -> JSONResponse:
 def create_app(
     rooms: list[Room],
     unit_of_work: Callable[[], AbstractContextManager[BookingService]],
+    cache: AvailabilityCache,
+    stats: Stats,
 ) -> FastAPI:
-    app = FastAPI(title="Hotel Booking API", version="1.0.0")
+    app = FastAPI(title="Hotel Booking API", version="1.1.0")
 
-    def service_dependency():
-        with unit_of_work() as service:
-            yield service
+    @app.get("/stats")
+    def get_stats():
+        return stats.snapshot()
 
     @app.get("/rooms/availability")
     def availability(
         checkIn: date = Query(...),
         checkOut: date = Query(...),
-        service: BookingService = Depends(service_dependency),
     ):
         stay = DateRange(checkIn, checkOut)
         if not stay.is_valid():
             return _problem(400, "InvalidDates", "Check-out must be after check-in.")
-        free = service.find_free_rooms(stay)
+
+        stats.increment("searches")
+        cached_room_numbers = cache.get(checkIn, checkOut)
+
+        if cached_room_numbers is not None:
+            stats.increment("cacheHits")
+            available_numbers = set(cached_room_numbers)
+            free = [room for room in rooms if room.number in available_numbers]
+        else:
+            stats.increment("cacheMisses")
+            with unit_of_work() as service:
+                free = service.find_free_rooms(stay)
+            cache.set(checkIn, checkOut, [room.number for room in free])
+
         return [{"number": room.number, "type": room.type} for room in free]
 
     @app.post("/reservations")
-    def create_reservation(
-        request: ReservationRequest,
-        service: BookingService = Depends(service_dependency),
-    ):
-        stay = DateRange(request.checkIn, request.checkOut)
+    def create_reservation(request: dict):
+        required = ("guestName", "email", "room", "checkIn", "checkOut")
+        if not isinstance(request, dict) or not all(
+            isinstance(request.get(field), str) and request[field]
+            for field in required
+        ):
+            return _problem(
+                400,
+                "InvalidRequest",
+                "guestName, email, room, checkIn and checkOut are required strings.",
+            )
+
+        try:
+            check_in = date.fromisoformat(request["checkIn"])
+            check_out = date.fromisoformat(request["checkOut"])
+        except ValueError:
+            return _problem(400, "InvalidDates", "Dates must use YYYY-MM-DD format.")
+
+        stay = DateRange(check_in, check_out)
         if not stay.is_valid():
             return _problem(400, "InvalidDates", "Check-out must be after check-in.")
 
-        room = next((item for item in rooms if item.number == request.room), None)
+        room = next((item for item in rooms if item.number == request["room"]), None)
         if room is None:
             return _problem(404, "NotFound", "Room was not found.")
 
-        result = service.reserve(
-            Guest(request.guestName, request.email), room, stay
-        )
+        with unit_of_work() as service:
+            result = service.reserve(
+                Guest(request["guestName"], request["email"]), room, stay
+            )
+
         if result.outcome == "Unavailable":
             return _problem(409, "Unavailable", "The room is not available for these dates.")
         if result.outcome == "InvalidDates":
             return _problem(400, "InvalidDates", "Check-out must be after check-in.")
+
+        # Invalidate only after the Unit of Work has committed successfully.
+        if result.outcome == "Accepted":
+            cache.invalidate()
 
         return JSONResponse(
             status_code=201,
@@ -86,12 +167,15 @@ def create_app(
         )
 
     @app.delete("/reservations/{reservation_id}", status_code=204)
-    def cancel_reservation(
-        reservation_id: str,
-        service: BookingService = Depends(service_dependency),
-    ):
-        if not service.cancel(reservation_id):
+    def cancel_reservation(reservation_id: str):
+        with unit_of_work() as service:
+            cancelled = service.cancel(reservation_id)
+
+        if not cancelled:
             return _problem(404, "NotFound", "Reservation was not found.")
+
+        # The database commit has completed before the cache version is raised.
+        cache.invalidate()
         return Response(status_code=204)
 
     @app.get("/openapi.yaml", include_in_schema=False)

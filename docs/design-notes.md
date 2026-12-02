@@ -60,3 +60,23 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 - API and PostgreSQL wiring are added without changing the four bounded-context public contracts.
 - The race demonstration remains intentionally reproducible; atomicity is scheduled for P09.
 - P08 should measure search latency before deciding whether Redis caching is worthwhile.
+
+
+# P08 design notes
+
+## Cache rule
+
+- Redis caches only `GET /rooms/availability`; the key contains a global availability version and the requested stay.
+- Cache entries contain available room numbers and expire after 30 seconds.
+- A successful booking or cancellation increments `availability:version` only after the PostgreSQL Unit of Work has committed.
+- Booking and cancellation always use `BookingService` and PostgreSQL. They never read the availability cache.
+- PostgreSQL remains the source of truth. The cache is only an optimization for search responses.
+
+## After
+
+- Tests: 14 Python tests pass.
+- Architecture: 3 import-linter contracts remain KEPT (17 checks in total).
+- Measurement: `docs/cache-experiment.md` records the no-cache and with-cache runs using actual local timings.
+- Stale result: before invalidation, a cached search may briefly show a room that has just been booked; PostgreSQL still rejects the conflicting booking.
+- Fix: successful POST and DELETE operations increment the cache version after commit, so the next availability search uses a fresh key.
+- Remaining issue: the simultaneous-booking race is intentionally still reproducible and is addressed in P09.

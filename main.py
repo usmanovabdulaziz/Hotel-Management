@@ -1,4 +1,4 @@
-"""Composition root: choose in-memory demo or PostgreSQL-backed API."""
+"""Composition root: choose in-memory demo or PostgreSQL + Redis API."""
 from __future__ import annotations
 
 import os
@@ -64,15 +64,20 @@ def run_race() -> None:
     omar_request.start()
     maya_request.join()
     omar_request.join()
+    confirmed = store.count_confirmed(R7, stay)
     print(f"Maya: {results['Maya']}")
     print(f"Omar: {results['Omar']}")
-    confirmed = store.count_confirmed(R7, stay)
     print(f"Confirmed reservations for R7 on 12-14 Nov: {confirmed}")
     print("Double booking! Both requests checked before either one saved."
           if confirmed > 1 else "Only one guest has R7.")
 
 
 def run_api() -> None:
+    from redis import Redis
+
+    from hotel_booking.api import CountingReservationStore, Stats, create_app
+    from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
+
     database_url = (
         f"postgresql+psycopg://hotel:hotel@localhost:"
         f"{os.getenv('HOTEL_DB_PORT', '5432')}/hotel"
@@ -80,21 +85,35 @@ def run_api() -> None:
     engine = create_engine(database_url, pool_pre_ping=True)
     rooms = PostgresRoomCatalog(engine).all()
     email = EmailNotificationSender()
+    stats = Stats()
+
+    redis_client = Redis(
+        host=os.getenv("HOTEL_REDIS_HOST", "localhost"),
+        port=int(os.getenv("HOTEL_REDIS_PORT", "6379")),
+        decode_responses=True,
+    )
+    # P08 intentionally has no Redis-down fallback: fail clearly at startup.
+    redis_client.ping()
+    cache = AvailabilityCache(RedisKeyValueStore(redis_client))
 
     @contextmanager
     def unit_of_work():
         with Session(engine) as session:
-            store = PostgresReservationStore(session, rooms)
-            service = BookingService(rooms, store, email)
+            postgres_store = PostgresReservationStore(session, rooms)
+            counting_store = CountingReservationStore(postgres_store, stats)
+            service = BookingService(rooms, counting_store, email)
             try:
                 yield service
-                store.save_changes()
+                postgres_store.save_changes()
             except Exception:
                 session.rollback()
                 raise
 
-    from hotel_booking.api import create_app
-    uvicorn.run(create_app(rooms, unit_of_work), host="localhost", port=5080)
+    uvicorn.run(
+        create_app(rooms, unit_of_work, cache, stats),
+        host="localhost",
+        port=5080,
+    )
 
 
 if __name__ == "__main__":

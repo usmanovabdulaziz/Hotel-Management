@@ -1,11 +1,21 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.0.0
-  description: API for room availability and reservation lifecycle.
+  version: 1.1.0
+  description: API for room availability, reservation lifecycle and cache statistics.
 servers:
   - url: http://localhost:5080
 paths:
+  /stats:
+    get:
+      summary: Read process-local API and cache counters
+      responses:
+        "200":
+          description: Current counters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Stats"
   /rooms/availability:
     get:
       summary: Search available rooms
@@ -21,6 +31,12 @@ paths:
       responses:
         "200":
           description: Available rooms
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Room"
         "400":
           $ref: "#/components/responses/InvalidDates"
   /reservations:
@@ -89,6 +105,20 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
   schemas:
+    Stats:
+      type: object
+      required: [searches, databaseQueries, cacheHits, cacheMisses]
+      properties:
+        searches: { type: integer, minimum: 0 }
+        databaseQueries: { type: integer, minimum: 0 }
+        cacheHits: { type: integer, minimum: 0 }
+        cacheMisses: { type: integer, minimum: 0 }
+    Room:
+      type: object
+      required: [number, type]
+      properties:
+        number: { type: string }
+        type: { type: string }
     Problem:
       type: object
       required: [type, title, status, detail]
@@ -96,6 +126,6 @@ components:
         type: { type: string }
         title:
           type: string
-          enum: [InvalidDates, Unavailable, NotFound, ValidationError, InternalError]
+          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, ValidationError, InternalError]
         status: { type: integer }
         detail: { type: string }
