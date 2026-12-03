@@ -12,7 +12,9 @@ import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications.internal import (
+    AfterCommitNotificationSender, EmailNotificationSender, QueuedNotificationSender,
+)
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import (
     InMemoryReservationStore, PostgresReservationStore,
@@ -84,7 +86,14 @@ def run_api() -> None:
     )
     engine = create_engine(database_url, pool_pre_ping=True)
     rooms = PostgresRoomCatalog(engine).all()
-    email = EmailNotificationSender()
+    email = EmailNotificationSender(
+        send_seconds=float(os.getenv("HOTEL_EMAIL_SECONDS", "0"))
+    )
+    notifications = QueuedNotificationSender(
+        email,
+        capacity=int(os.getenv("HOTEL_QUEUE_CAPACITY", "10")),
+        workers=int(os.getenv("HOTEL_WORKERS", "1")),
+    )
     stats = Stats()
 
     redis_client = Redis(
@@ -103,19 +112,36 @@ def run_api() -> None:
         with Session(engine) as session:
             postgres_store = PostgresReservationStore(session, rooms)
             counting_store = CountingReservationStore(postgres_store, stats)
-            service = BookingService(rooms, counting_store, email, slow_step_seconds=slow_step)
+            after_commit = AfterCommitNotificationSender(notifications)
+            service = BookingService(
+                rooms, counting_store, after_commit, slow_step_seconds=slow_step
+            )
             try:
                 yield service
                 postgres_store.save_changes()
+                # Only offer the email after the reservation transaction committed.
+                after_commit.commit()
             except Exception:
+                after_commit.discard()
                 session.rollback()
                 raise
 
-    uvicorn.run(
-        create_app(rooms, configured_unit_of_work, cache, stats),
-        host="localhost",
-        port=int(os.getenv("HOTEL_PORT", "5080")),
-    )
+    try:
+        uvicorn.run(
+            create_app(rooms, configured_unit_of_work, cache, stats, notifications.counts),
+            host="localhost",
+            port=int(os.getenv("HOTEL_PORT", "5080")),
+        )
+    finally:
+        print("Draining the notification queue...")
+        notifications.close(drain=True)
+        counts = notifications.counts()
+        print(
+            "Notification worker stopped. "
+            f"accepted={counts.accepted} completed={counts.completed} queued={counts.queued}"
+        )
+        redis_client.close()
+        engine.dispose()
 
 
 if __name__ == "__main__":

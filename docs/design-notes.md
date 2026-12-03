@@ -108,3 +108,19 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 - The actual PostgreSQL race and the two psql timing exercises must be run on
   the learner's Docker environment; their measured timings belong in
   `docs/interleaving.md`.
+
+# P10 design notes
+
+## Notification concurrency model
+
+- **Actor:** rejected because confirmations are one background stage; a mailbox per room would also move booking serialization away from PostgreSQL's P09 constraint.
+- **Reactive pipeline:** rejected because this workflow has one stage, not a multi-stage stream that needs composable backpressure.
+- **Fork–join:** rejected because the booking does not wait for the email and the email is not a part of the booking result.
+- **Structured concurrency:** rejected because the confirmation must outlive the HTTP request that caused it.
+- **Software transactional memory:** rejected because there is no compound shared in-memory state to compose; the thread-safe queue is the only shared structure.
+- **Kept: bounded in-memory queue with one worker.** It is the smallest model that moves fire-and-forget work out of the request and places a deliberate limit on pending jobs.
+
+## Explicit limit
+
+- A normal shutdown drains accepted jobs, but a forced process/container death loses jobs still in memory. P17's transactional outbox is the durable fix.
+- A full queue refuses the email, not the booking; `notificationsRejected` makes that cost visible.

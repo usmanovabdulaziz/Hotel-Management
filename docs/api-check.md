@@ -91,3 +91,37 @@ WHERE room = 'R7' AND status = 'Confirmed'
 A direct overlapping `INSERT` into `reservations` must fail with the named
 `reservations_no_overlap` exclusion constraint. This verifies that the rule
 cannot be bypassed by another application code path.
+
+## P10 notification queue checks
+
+Start the app with a deliberately slow sender; the bounded queue is still non-blocking:
+
+```bash
+HOTEL_EMAIL_SECONDS=1 python main.py
+```
+
+In another terminal, run the 30-booking burst:
+
+```bash
+python tools/burst.py
+```
+
+All 30 bookings should return `201`; the email queue may refuse some confirmations once its default
+capacity of 10 is full. The exact accepted/rejected split depends on worker scheduling. Check
+`GET /stats` and verify:
+
+- `notificationsAccepted + notificationsRejected` is 30.
+- `notificationsQueued` is never greater than 10.
+- `notificationsAccepted - notificationsCompleted - notificationsQueued` is between 0 and the
+  worker count (jobs currently being sent).
+- After the worker catches up, accepted equals completed and queued is zero.
+
+The four notification counters are process-local and appear alongside the P08 cache counters.
+Capacity and worker count can be configured with `HOTEL_QUEUE_CAPACITY` and `HOTEL_WORKERS`.
+
+Press Ctrl+C and wait for the shutdown message. The app drains accepted jobs before exiting, so
+`accepted == completed` and `queued == 0` after a successful graceful shutdown. A forced process
+kill cannot drain an in-memory queue; see `docs/queue-trace.md` and ADR-004 for the limitation.
+
+P10 adds three tests: immediate hand-off to a slow sender, bounded/refused burst with published
+counters, and drained shutdown. Expected total: 19 Python tests plus 3 import contracts = 22 checks.

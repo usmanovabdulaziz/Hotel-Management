@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.1.0
+  version: 1.2.0
   description: API for room availability, reservation lifecycle and cache statistics.
 servers:
   - url: http://localhost:5080
@@ -107,12 +107,28 @@ components:
   schemas:
     Stats:
       type: object
-      required: [searches, databaseQueries, cacheHits, cacheMisses]
+      required: [searches, databaseQueries, cacheHits, cacheMisses, notificationsAccepted, notificationsRejected, notificationsCompleted, notificationsQueued]
       properties:
         searches: { type: integer, minimum: 0 }
         databaseQueries: { type: integer, minimum: 0 }
         cacheHits: { type: integer, minimum: 0 }
         cacheMisses: { type: integer, minimum: 0 }
+        notificationsAccepted:
+          type: integer
+          minimum: 0
+          description: Confirmation emails accepted by the in-memory queue.
+        notificationsRejected:
+          type: integer
+          minimum: 0
+          description: Confirmation emails refused because the queue was full; the booking still succeeded.
+        notificationsCompleted:
+          type: integer
+          minimum: 0
+          description: Confirmation emails successfully sent by a worker.
+        notificationsQueued:
+          type: integer
+          minimum: 0
+          description: Confirmation emails currently waiting for a worker.
     Room:
       type: object
       required: [number, type]

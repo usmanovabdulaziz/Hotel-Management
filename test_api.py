@@ -1,12 +1,15 @@
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+import time
+from datetime import date
 
 from fastapi.testclient import TestClient
 
 from hotel_booking.api import CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
-from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications import Confirmation
+from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingService
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
@@ -50,7 +53,7 @@ class InMemoryKeyValueStore:
         return value
 
 
-def new_client(store=None, slow_step_seconds=0):
+def new_client(store=None, slow_step_seconds=0, notification_counts=None):
     store = store or InMemoryReservationStore()
     stats = Stats()
     cache = AvailabilityCache(InMemoryKeyValueStore())
@@ -62,7 +65,7 @@ def new_client(store=None, slow_step_seconds=0):
     def unit_of_work():
         yield service
 
-    return TestClient(create_app([R7, R8], unit_of_work, cache, stats))
+    return TestClient(create_app([R7, R8], unit_of_work, cache, stats, notification_counts))
 
 
 class ApiTests(unittest.TestCase):
@@ -146,6 +149,72 @@ class ApiTests(unittest.TestCase):
                 second = pool.submit(second_client.post, "/reservations", json={**MAYA, "guestName": "Omar", "email": "omar@example.com"})
                 responses = [first.result(), second.result()]
         self.assertEqual(sorted(response.status_code for response in responses), [201, 409])
+
+
+    @staticmethod
+    def _confirmation(number: int) -> Confirmation:
+        return Confirmation(
+            reservation_id=f"R{number}",
+            guest_email=f"guest{number}@example.com",
+            room_number="R7",
+            check_in=date(2026, 12, 1),
+            check_out=date(2026, 12, 2),
+        )
+
+    def test_booking_hands_off_a_slow_confirmation_without_waiting(self):
+        slow = EmailNotificationSender(send_seconds=1)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        self.addCleanup(notifications.close, False)
+
+        started = time.monotonic()
+        notifications.send_confirmation(self._confirmation(1))
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.1)
+        self.assertEqual(0, slow.sent)
+        self.assertEqual(1, notifications.counts().accepted)
+
+    def test_burst_is_bounded_and_queue_counters_are_published(self):
+        notifications = QueuedNotificationSender(
+            EmailNotificationSender(send_seconds=1), capacity=10, workers=1
+        )
+        self.addCleanup(notifications.close, False)
+        for number in range(30):
+            notifications.send_confirmation(self._confirmation(number))
+
+        counts = notifications.counts()
+        self.assertEqual(30, counts.accepted + counts.rejected)
+        self.assertLessEqual(counts.queued, 10)
+        self.assertGreater(counts.rejected, 0)
+        in_flight = counts.accepted - counts.completed - counts.queued
+        self.assertGreaterEqual(in_flight, 0)
+        self.assertLessEqual(in_flight, 1)
+
+        with new_client(notification_counts=notifications.counts) as client:
+            published = client.get("/stats").json()
+        self.assertEqual(30, published["notificationsAccepted"] + published["notificationsRejected"])
+        self.assertLessEqual(published["notificationsQueued"], 10)
+        published_in_flight = (
+            published["notificationsAccepted"]
+            - published["notificationsCompleted"]
+            - published["notificationsQueued"]
+        )
+        self.assertGreaterEqual(published_in_flight, 0)
+        self.assertLessEqual(published_in_flight, 1)
+
+    def test_drained_shutdown_finishes_every_accepted_confirmation(self):
+        slow = EmailNotificationSender(send_seconds=0.02)
+        notifications = QueuedNotificationSender(slow, capacity=10, workers=1)
+        for number in range(10):
+            notifications.send_confirmation(self._confirmation(number))
+
+        notifications.close(drain=True)
+        counts = notifications.counts()
+        self.assertEqual(10, counts.accepted)
+        self.assertEqual(10, counts.completed)
+        self.assertEqual(0, counts.queued)
+        self.assertEqual(10, slow.sent)
+
 
 
 if __name__ == "__main__":

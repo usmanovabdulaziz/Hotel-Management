@@ -9,6 +9,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
     BookingService, DateRange, Guest, Reservation, ReservationStore,
 )
@@ -89,12 +90,22 @@ def create_app(
     unit_of_work: Callable[[], AbstractContextManager[BookingService]],
     cache: AvailabilityCache,
     stats: Stats,
+    notification_counts: Callable[[], NotificationCounts] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Hotel Booking API", version="1.2.0")
 
     @app.get("/stats")
     def get_stats():
-        return stats.snapshot()
+        snapshot = stats.snapshot()
+        if notification_counts is not None:
+            notifications = notification_counts()
+            snapshot.update({
+                "notificationsAccepted": notifications.accepted,
+                "notificationsRejected": notifications.rejected,
+                "notificationsCompleted": notifications.completed,
+                "notificationsQueued": notifications.queued,
+            })
+        return snapshot
 
     @app.get("/rooms/availability")
     def availability(
