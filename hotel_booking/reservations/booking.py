@@ -9,7 +9,16 @@ from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
 
 
-class ReservationStore(Protocol):
+class OverlapRejected(Exception):
+    """The storage layer refused a reservation because it overlaps another one."""
+
+
+class NextReservationId(Protocol):
+    """Public ID-generation capability supplied by the active reservation store."""
+    def next_reservation_id(self) -> str: ...
+
+
+class ReservationStore(NextReservationId, Protocol):
     """Storage contract required by BookingService."""
     def count(self) -> int: ...
     def has_overlap(self, room: Room, stay: DateRange) -> bool: ...
@@ -51,10 +60,15 @@ class BookingService:
         if self.store.has_overlap(room, stay):
             return BookingResult("Unavailable")
 
-        # Deliberately retained for the P04 race demonstration; P09 addresses atomicity.
+        # Deliberately configurable so the race tool can widen the check/save gap.
         time.sleep(self.slow_step_seconds)
-        reservation = Reservation(f"R{101 + self.store.count()}", guest, room, stay)
-        self.store.save(reservation)
+        reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
+        try:
+            # The store is the final authority: it must reject a clash atomically.
+            self.store.save(reservation)
+        except OverlapRejected:
+            return BookingResult("Unavailable")
+
         try:
             self.notifications.send_confirmation(
                 Confirmation(

@@ -50,6 +50,10 @@ class CountingReservationStore:
         self._count()
         return self._wrapped.count()
 
+    def next_reservation_id(self) -> str:
+        self._count()
+        return self._wrapped.next_reservation_id()
+
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
         self._count()
         return self._wrapped.has_overlap(room, stay)
@@ -86,7 +90,7 @@ def create_app(
     cache: AvailabilityCache,
     stats: Stats,
 ) -> FastAPI:
-    app = FastAPI(title="Hotel Booking API", version="1.1.0")
+    app = FastAPI(title="Hotel Booking API", version="1.2.0")
 
     @app.get("/stats")
     def get_stats():

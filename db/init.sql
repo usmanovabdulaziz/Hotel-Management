@@ -1,3 +1,5 @@
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 CREATE TABLE IF NOT EXISTS rooms (
     number VARCHAR(20) PRIMARY KEY,
     room_type VARCHAR(50) NOT NULL
@@ -18,3 +20,32 @@ INSERT INTO rooms (number, room_type) VALUES
     ('R7', 'Standard'),
     ('R8', 'Deluxe')
 ON CONFLICT (number) DO NOTHING;
+
+-- Sequence IDs remain unique across concurrent application instances.
+CREATE SEQUENCE IF NOT EXISTS reservation_ids START WITH 101;
+SELECT setval(
+    'reservation_ids',
+    GREATEST(
+        COALESCE((SELECT MAX(substring(id FROM 2)::bigint)
+                  FROM reservations WHERE id ~ '^R[0-9]+$'), 100),
+        100
+    ),
+    true
+);
+
+-- Database-level invariant: confirmed reservations for one room may not overlap.
+-- If this fails on an existing database, clean up the duplicate confirmed rows first.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'reservations_no_overlap'
+    ) THEN
+        ALTER TABLE reservations
+            ADD CONSTRAINT reservations_no_overlap
+            EXCLUDE USING gist (
+                room WITH =,
+                daterange(check_in, check_out, '[)') WITH &&
+            ) WHERE (status = 'Confirmed');
+    END IF;
+END
+$$;

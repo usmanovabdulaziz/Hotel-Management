@@ -42,3 +42,52 @@ docker compose exec db psql -U hotel -d hotel -c "SELECT id, guest_name, room, c
 ```
 
 Expected state after the restart check: R101 is Cancelled and R102 is Confirmed.
+
+## P09 concurrency checks
+
+The P09 build uses a PostgreSQL sequence for IDs and a database exclusion
+constraint for the no-overlap invariant. The sequence may skip values after a
+failed insert; IDs are unique, not gapless.
+
+For the controlled two-request race, first ensure there are no existing
+confirmed R7 bookings overlapping 2026-11-12 to 2026-11-14. Start the API with
+a deliberately wide check/insert gap:
+
+```bash
+# Terminal 1
+HOTEL_SLOW_STEP=1 python main.py
+
+# Terminal 2: send both requests concurrently to the same instance
+python tools/race_http.py http://localhost:5080
+```
+
+Expected final P09 result: one `201 Created`, one `409 Conflict`, and exactly
+one confirmed R7 reservation for those nights.
+
+For two independent app processes:
+
+```bash
+# Terminal 1
+HOTEL_SLOW_STEP=1 python main.py
+
+# Terminal 2
+HOTEL_SLOW_STEP=1 HOTEL_PORT=5081 python main.py
+
+# Terminal 3
+python tools/race_http.py http://localhost:5080 --second-url http://localhost:5081
+```
+
+The result must still be one `201` and one `409`. Check the database directly:
+
+```sql
+SELECT COUNT(*)
+FROM reservations
+WHERE room = 'R7' AND status = 'Confirmed'
+  AND check_in < DATE '2026-11-14'
+  AND DATE '2026-11-12' < check_out;
+-- exactly 1
+```
+
+A direct overlapping `INSERT` into `reservations` must fail with the named
+`reservations_no_overlap` exclusion constraint. This verifies that the rule
+cannot be bypassed by another application code path.

@@ -96,12 +96,14 @@ def run_api() -> None:
     redis_client.ping()
     cache = AvailabilityCache(RedisKeyValueStore(redis_client))
 
+    slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
+    # Each process owns its own service instance; PostgreSQL enforces the shared rule.
     @contextmanager
-    def unit_of_work():
+    def configured_unit_of_work():
         with Session(engine) as session:
             postgres_store = PostgresReservationStore(session, rooms)
             counting_store = CountingReservationStore(postgres_store, stats)
-            service = BookingService(rooms, counting_store, email)
+            service = BookingService(rooms, counting_store, email, slow_step_seconds=slow_step)
             try:
                 yield service
                 postgres_store.save_changes()
@@ -110,9 +112,9 @@ def run_api() -> None:
                 raise
 
     uvicorn.run(
-        create_app(rooms, unit_of_work, cache, stats),
+        create_app(rooms, configured_unit_of_work, cache, stats),
         host="localhost",
-        port=5080,
+        port=int(os.getenv("HOTEL_PORT", "5080")),
     )
 
 

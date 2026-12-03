@@ -80,3 +80,31 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 - Stale result: before invalidation, a cached search may briefly show a room that has just been booked; PostgreSQL still rejects the conflicting booking.
 - Fix: successful POST and DELETE operations increment the cache version after commit, so the next availability search uses a fresh key.
 - Remaining issue: the simultaneous-booking race is intentionally still reproducible and is addressed in P09.
+
+# P09 design notes
+
+## Booking concurrency
+
+- The invariant is enforced in PostgreSQL, not by an application-process lock.
+- `InMemoryReservationStore.save()` protects its overlap check and append with
+  one `threading.Lock`; this makes the `--race` demo safe inside one process.
+- `PostgresReservationStore` uses `reservation_ids` for unique IDs across
+  processes and relies on the `reservations_no_overlap` GiST exclusion
+  constraint as the final authority.
+- `BookingService` retains the overlap pre-check for a friendly fast `409`,
+  but treats `OverlapRejected` from storage as `Unavailable` too.
+- API responses map both conflict paths to HTTP `409`; successful POST/DELETE
+  operations still invalidate the P08 availability cache only after commit.
+- `HOTEL_SLOW_STEP` widens the check/insert gap for controlled race experiments;
+  `HOTEL_PORT` allows a second API process to listen on another local port.
+
+## Verification
+
+- Python: 16 unit/API tests, including two concurrent-booking tests.
+- Architecture: the same three import-linter contracts should remain KEPT.
+- Manual PostgreSQL checks: one `201` and one `409` against one or two app
+  instances; exactly one confirmed reservation; a direct overlapping SQL
+  insert is rejected by `reservations_no_overlap`.
+- The actual PostgreSQL race and the two psql timing exercises must be run on
+  the learner's Docker environment; their measured timings belong in
+  `docs/interleaving.md`.

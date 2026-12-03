@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 
 from fastapi.testclient import TestClient
@@ -49,12 +50,13 @@ class InMemoryKeyValueStore:
         return value
 
 
-def new_client():
-    store = InMemoryReservationStore()
+def new_client(store=None, slow_step_seconds=0):
+    store = store or InMemoryReservationStore()
     stats = Stats()
     cache = AvailabilityCache(InMemoryKeyValueStore())
     counting_store = CountingReservationStore(store, stats)
-    service = BookingService([R7, R8], counting_store, EmailNotificationSender())
+    service = BookingService([R7, R8], counting_store, EmailNotificationSender(),
+                             slow_step_seconds=slow_step_seconds)
 
     @contextmanager
     def unit_of_work():
@@ -125,6 +127,25 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(ONLY_R8, client.get(SEARCH).text)
             self.assertEqual(204, client.delete("/reservations/R101").status_code)
             self.assertEqual(BOTH_FREE, client.get(SEARCH).text)
+
+
+    def test_two_simultaneous_bookings_on_one_instance_return_one_201_and_one_409(self):
+        with new_client(slow_step_seconds=0.15) as client:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(client.post, "/reservations", json=MAYA)
+                second = pool.submit(client.post, "/reservations", json={**MAYA, "guestName": "Omar", "email": "omar@example.com"})
+                responses = [first.result(), second.result()]
+        self.assertEqual(sorted(response.status_code for response in responses), [201, 409])
+
+    def test_two_app_instances_sharing_the_store_cannot_double_book(self):
+        shared_store = InMemoryReservationStore()
+        with new_client(shared_store, slow_step_seconds=0.15) as first_client, \
+             new_client(shared_store, slow_step_seconds=0.15) as second_client:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(first_client.post, "/reservations", json=MAYA)
+                second = pool.submit(second_client.post, "/reservations", json={**MAYA, "guestName": "Omar", "email": "omar@example.com"})
+                responses = [first.result(), second.result()]
+        self.assertEqual(sorted(response.status_code for response in responses), [201, 409])
 
 
 if __name__ == "__main__":
