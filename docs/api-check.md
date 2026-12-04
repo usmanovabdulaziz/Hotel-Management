@@ -125,3 +125,36 @@ kill cannot drain an in-memory queue; see `docs/queue-trace.md` and ADR-004 for 
 
 P10 adds three tests: immediate hand-off to a slow sender, bounded/refused burst with published
 counters, and drained shutdown. Expected total: 19 Python tests plus 3 import contracts = 22 checks.
+
+## P11 · Idempotent booking and safe retries
+
+Run the complete suite (23 Python tests plus 3 architecture contracts = 26 checks):
+
+```bash
+python -m unittest -v
+lint-imports
+```
+
+The P11 API checks prove:
+
+- Two identical `POST /reservations` requests with the same `Idempotency-Key` both return `201` with identical bodies, while only one reservation is stored.
+- Reusing a key with a different request body returns `422 IdempotencyKeyReused`.
+- Two different keys can create two independent bookings; requests without the header keep the P10 behavior.
+- The retry helper stops at its deadline, counting both operation time and backoff waits.
+
+For the PostgreSQL API, the key row and reservation row are committed in one transaction. The key table is created by `db/init.sql`. For an existing P10 database, apply the additive migration without deleting existing reservations:
+
+```bash
+docker compose exec -T db psql -U hotel -d hotel < db/migrations/011_idempotency_keys.sql
+```
+
+A fresh database also receives the table from `db/init.sql`. Avoid `docker compose down -v` unless you intentionally want to delete the local PostgreSQL volume.
+
+Example request header:
+
+```http
+Idempotency-Key: k-7f3a
+```
+
+Use the same key only for retries of the same booking payload. Generate a new key for a new booking intention. Keys are retained for 24 hours; cleanup must not shorten that window.
+

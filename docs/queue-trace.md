@@ -123,3 +123,8 @@ email, and after restart the application cannot know which messages were lost.
 The durable fix is a **transactional outbox**: write the reservation and its notification job in
 the same database transaction, then let a separate worker deliver and mark the job. P17 builds that
 model. P10 deliberately does not pretend that graceful shutdown makes an in-memory queue durable.
+
+## P11 interaction
+
+The booking is committed before its confirmation is offered to the P10 notification queue. An idempotent retry returns the stored reservation and does not stage or enqueue another confirmation.
+

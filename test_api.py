@@ -11,6 +11,8 @@ from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.notifications import Confirmation
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingService
+from hotel_booking.reservations.internal import InMemoryIdempotencyStore
+from hotel_booking.api_retry import with_backoff
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
 
@@ -53,19 +55,26 @@ class InMemoryKeyValueStore:
         return value
 
 
-def new_client(store=None, slow_step_seconds=0, notification_counts=None):
+def new_app(store=None, slow_step_seconds=0, notification_counts=None):
     store = store or InMemoryReservationStore()
+    keys = InMemoryIdempotencyStore()
     stats = Stats()
     cache = AvailabilityCache(InMemoryKeyValueStore())
     counting_store = CountingReservationStore(store, stats)
     service = BookingService([R7, R8], counting_store, EmailNotificationSender(),
                              slow_step_seconds=slow_step_seconds)
 
-    @contextmanager
-    def unit_of_work():
-        yield service
+    def unit_of_work(work):
+        # The in-memory test adapter shares one key store and reservation store
+        # across requests, just as the API process shares the PostgreSQL tables.
+        return work(service, keys)
 
-    return TestClient(create_app([R7, R8], unit_of_work, cache, stats, notification_counts))
+    return create_app([R7, R8], unit_of_work, cache, stats, notification_counts), store
+
+
+def new_client(store=None, slow_step_seconds=0, notification_counts=None):
+    app, _ = new_app(store, slow_step_seconds, notification_counts)
+    return TestClient(app)
 
 
 class ApiTests(unittest.TestCase):
@@ -160,6 +169,86 @@ class ApiTests(unittest.TestCase):
             check_in=date(2026, 12, 1),
             check_out=date(2026, 12, 2),
         )
+
+
+    def test_the_same_key_twice_makes_one_booking_and_returns_the_same_id(self):
+        app, store = new_app()
+        with TestClient(app) as client:
+            first = client.post("/reservations", json=MAYA,
+                                headers={"Idempotency-Key": "k-7f3a"})
+            # Deliberately ignore the first answer, as if it was lost in transit.
+            retry = client.post("/reservations", json=MAYA,
+                                headers={"Idempotency-Key": "k-7f3a"})
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, retry.status_code)
+        self.assertEqual(first.content, retry.content)
+        self.assertEqual(1, store.count(), "the retry must not create a second reservation")
+
+    def test_reusing_a_key_for_a_different_request_returns_422(self):
+        with new_client() as client:
+            first = client.post("/reservations", json=MAYA,
+                                headers={"Idempotency-Key": "k-7f3a"})
+            different_request = {**MAYA, "room": "R8"}
+            second = client.post("/reservations", json=different_request,
+                                 headers={"Idempotency-Key": "k-7f3a"})
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(422, second.status_code)
+        self.assertEqual("IdempotencyKeyReused", second.json()["title"])
+
+    def test_two_different_keys_can_make_two_independent_bookings(self):
+        with new_client() as client:
+            first = client.post("/reservations", json=MAYA,
+                                headers={"Idempotency-Key": "booking-maya-1"})
+            second = client.post(
+                "/reservations",
+                json={**MAYA, "guestName": "Omar", "email": "omar@example.com", "room": "R8"},
+                headers={"Idempotency-Key": "booking-omar-1"},
+            )
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, second.status_code)
+        self.assertNotEqual(first.json()["id"], second.json()["id"])
+
+    def test_retry_helper_stops_at_its_deadline(self):
+        attempts = 0
+        slept = 0
+        clock = 0
+        attempt_ms = 0
+
+        def operation():
+            nonlocal attempts, clock
+            attempts += 1
+            clock += attempt_ms
+            raise RuntimeError("the server never answered")
+
+        def sleep(milliseconds):
+            nonlocal slept, clock
+            slept += milliseconds
+            clock += milliseconds
+
+        with self.assertRaisesRegex(RuntimeError, "the server never answered"):
+            with_backoff(
+                operation,
+                deadline_ms=1000,
+                wait=lambda ceiling: ceiling,
+                sleep=sleep,
+                now=lambda: clock,
+                retryable=lambda _error: True,
+            )
+        self.assertEqual(4, attempts)
+        self.assertEqual(700, slept)
+
+        attempts, slept, clock, attempt_ms = 0, 0, 0, 300
+        with self.assertRaises(RuntimeError):
+            with_backoff(
+                operation,
+                deadline_ms=1000,
+                wait=lambda ceiling: ceiling,
+                sleep=sleep,
+                now=lambda: clock,
+                retryable=lambda _error: True,
+            )
+        self.assertEqual(3, attempts)
+        self.assertEqual(300, slept)
 
     def test_booking_hands_off_a_slow_confirmation_without_waiting(self):
         slow = EmailNotificationSender(send_seconds=1)

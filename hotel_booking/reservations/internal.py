@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from threading import Lock
+from threading import Condition, Lock
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
+
+from hotel_booking.reservations.idempotency import IdempotencyStore, KeyClaim
 
 from hotel_booking.reservations.booking import OverlapRejected
 from hotel_booking.reservations.domain import (
@@ -89,27 +91,30 @@ class PostgresReservationStore:
 
     def save(self, reservation: Reservation) -> None:
         try:
-            self.session.execute(
-                text("""
-                    INSERT INTO reservations
-                        (id, guest_name, guest_email, room, check_in, check_out, status)
-                    VALUES
-                        (:id, :guest_name, :guest_email, :room, :check_in, :check_out, :status)
-                """),
-                {
-                    "id": reservation.id,
-                    "guest_name": reservation.guest.name,
-                    "guest_email": reservation.guest.email,
-                    "room": reservation.room.number,
-                    "check_in": reservation.stay.check_in,
-                    "check_out": reservation.stay.check_out,
-                    "status": reservation.status.value,
-                },
-            )
+            # A savepoint keeps the outer P11 transaction usable when PostgreSQL
+            # rejects an overlapping reservation (SQLSTATE 23P01).
+            with self.session.begin_nested():
+                self.session.execute(
+                    text("""
+                        INSERT INTO reservations
+                            (id, guest_name, guest_email, room, check_in, check_out, status)
+                        VALUES
+                            (:id, :guest_name, :guest_email, :room, :check_in, :check_out, :status)
+                    """),
+                    {
+                        "id": reservation.id,
+                        "guest_name": reservation.guest.name,
+                        "guest_email": reservation.guest.email,
+                        "room": reservation.room.number,
+                        "check_in": reservation.stay.check_in,
+                        "check_out": reservation.stay.check_out,
+                        "status": reservation.status.value,
+                    },
+                )
         except IntegrityError as exc:
             constraint_name = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
-            self.session.rollback()
-            if constraint_name == "reservations_no_overlap":
+            sqlstate = getattr(exc.orig, "sqlstate", None)
+            if sqlstate == "23P01" and constraint_name == "reservations_no_overlap":
                 raise OverlapRejected(
                     f"{reservation.room.number} already has a confirmed reservation for these nights."
                 ) from exc
@@ -148,9 +153,94 @@ class PostgresReservationStore:
         ).scalar_one())
 
     def save_changes(self) -> None:
+        # Flush state changes into the caller-owned P11 transaction. The unit
+        # of work, not this repository, decides whether that transaction commits.
         for reservation in self._loaded.values():
             self.session.execute(
                 text("UPDATE reservations SET status = :status WHERE id = :id"),
                 {"status": reservation.status.value, "id": reservation.id},
             )
-        self.session.commit()
+
+
+class InMemoryIdempotencyStore:
+    """Thread-safe test implementation of the Reservations idempotency contract."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, tuple[str, str | None]] = {}
+        self._condition = Condition(Lock())
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim:
+        with self._condition:
+            if key not in self._keys:
+                self._keys[key] = (request_hash, None)
+                return KeyClaim(True)
+            stored_hash, reservation_id = self._keys[key]
+            # In tests, a concurrent duplicate waits for the first claimant to
+            # complete or release, mirroring the database primary-key wait.
+            while reservation_id is None and key in self._keys:
+                self._condition.wait(timeout=5)
+                stored_hash, reservation_id = self._keys.get(key, (stored_hash, None))
+            if key not in self._keys:
+                self._keys[key] = (request_hash, None)
+                return KeyClaim(True)
+            return KeyClaim(False, stored_hash, reservation_id)
+
+    def complete(self, key: str, reservation_id: str) -> None:
+        with self._condition:
+            request_hash, _ = self._keys[key]
+            self._keys[key] = (request_hash, reservation_id)
+            self._condition.notify_all()
+
+    def release(self, key: str) -> None:
+        with self._condition:
+            self._keys.pop(key, None)
+            self._condition.notify_all()
+
+
+class PostgresIdempotencyStore:
+    """Key store sharing the exact SQLAlchemy session/transaction with reservations."""
+
+    UNIQUE_VIOLATION = "23505"
+    DEADLOCK_DETECTED = "40P01"
+
+    def __init__(self, session) -> None:
+        self.session = session
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim:
+        # A failed PostgreSQL statement aborts its transaction. The nested
+        # transaction supplies a savepoint so we can read the existing row.
+        for attempt in range(2):
+            try:
+                with self.session.begin_nested():
+                    self.session.execute(
+                        text("""
+                            INSERT INTO idempotency_keys (key, request_hash)
+                            VALUES (:key, :request_hash)
+                        """),
+                        {"key": key, "request_hash": request_hash},
+                    )
+                return KeyClaim(True)
+            except IntegrityError as exc:
+                sqlstate = getattr(exc.orig, "sqlstate", None)
+                if sqlstate == self.UNIQUE_VIOLATION:
+                    stored = self.session.execute(
+                        text("""
+                            SELECT request_hash, reservation_id
+                            FROM idempotency_keys WHERE key = :key
+                        """),
+                        {"key": key},
+                    ).mappings().one()
+                    return KeyClaim(False, stored["request_hash"], stored["reservation_id"])
+                if sqlstate == self.DEADLOCK_DETECTED and attempt == 0:
+                    continue
+                raise
+        raise RuntimeError("Idempotency key claim could not be completed")
+
+    def complete(self, key: str, reservation_id: str) -> None:
+        self.session.execute(
+            text("UPDATE idempotency_keys SET reservation_id = :reservation_id WHERE key = :key"),
+            {"key": key, "reservation_id": reservation_id},
+        )
+
+    def release(self, key: str) -> None:
+        self.session.execute(text("DELETE FROM idempotency_keys WHERE key = :key"), {"key": key})

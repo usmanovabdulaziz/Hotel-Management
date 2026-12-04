@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.2.0
-  description: API for room availability, reservation lifecycle and cache statistics.
+  version: 1.3.0
+  description: API for room availability, idempotent reservation creation, reservation lifecycle and cache statistics.
 servers:
   - url: http://localhost:5080
 paths:
@@ -41,7 +41,14 @@ paths:
           $ref: "#/components/responses/InvalidDates"
   /reservations:
     post:
-      summary: Create a reservation
+      summary: Create a reservation (optionally idempotent)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, minLength: 1 }
+          example: k-7f3a
+          description: Generated once per booking intention and sent unchanged on every retry. The same key and same body return the original 201 response; using the key with a different body returns 422.
       requestBody:
         required: true
         content:
@@ -64,6 +71,10 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Unavailable"
+        "422":
+          $ref: "#/components/responses/IdempotencyKeyReused"
+        "503":
+          $ref: "#/components/responses/IdempotencyResultPending"
   /reservations/{reservation_id}:
     delete:
       summary: Cancel a reservation
@@ -91,6 +102,16 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
     NotFound:
       description: Resource not found
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    IdempotencyKeyReused:
+      description: IdempotencyKeyReused when the key was already used for a different request.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    IdempotencyResultPending:
+      description: The original request has not finished; retry with the same key.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -142,6 +163,6 @@ components:
         type: { type: string }
         title:
           type: string
-          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, ValidationError, InternalError]
+          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, IdempotencyKeyReused, IdempotencyResultPending, ValidationError, InternalError]
         status: { type: integer }
         detail: { type: string }

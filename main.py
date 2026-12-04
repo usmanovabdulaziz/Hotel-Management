@@ -17,7 +17,7 @@ from hotel_booking.notifications.internal import (
 )
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import (
-    InMemoryReservationStore, PostgresReservationStore,
+    InMemoryReservationStore, PostgresIdempotencyStore, PostgresReservationStore,
 )
 from hotel_booking.rooms import Room
 from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresRoomCatalog
@@ -77,6 +77,8 @@ def run_race() -> None:
 def run_api() -> None:
     from redis import Redis
 
+    from fastapi import Response
+
     from hotel_booking.api import CountingReservationStore, Stats, create_app
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
 
@@ -107,23 +109,39 @@ def run_api() -> None:
 
     slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
     # Each process owns its own service instance; PostgreSQL enforces the shared rule.
-    @contextmanager
-    def configured_unit_of_work():
+    def configured_unit_of_work(work):
+        """Run all request writes through one explicit PostgreSQL transaction."""
         with Session(engine) as session:
+            transaction = session.begin()
             postgres_store = PostgresReservationStore(session, rooms)
+            keys = PostgresIdempotencyStore(session)
             counting_store = CountingReservationStore(postgres_store, stats)
             after_commit = AfterCommitNotificationSender(notifications)
             service = BookingService(
                 rooms, counting_store, after_commit, slow_step_seconds=slow_step
             )
             try:
-                yield service
+                answer = work(service, keys)
                 postgres_store.save_changes()
-                # Only offer the email after the reservation transaction committed.
-                after_commit.commit()
+                if isinstance(answer, Response):
+                    commit = 200 <= answer.status_code < 300
+                elif isinstance(answer, bool):
+                    commit = answer
+                else:
+                    commit = True
+
+                if commit:
+                    transaction.commit()
+                    # A confirmation enters the P10 queue only after the DB commit.
+                    after_commit.commit()
+                else:
+                    transaction.rollback()
+                    after_commit.discard()
+                return answer
             except Exception:
                 after_commit.discard()
-                session.rollback()
+                if transaction.is_active:
+                    transaction.rollback()
                 raise
 
     try:

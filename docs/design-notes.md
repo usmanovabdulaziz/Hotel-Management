@@ -124,3 +124,12 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 
 - A normal shutdown drains accepted jobs, but a forced process/container death loses jobs still in memory. P17's transactional outbox is the durable fix.
 - A full queue refuses the email, not the booking; `notificationsRejected` makes that cost visible.
+
+# P11 design notes
+
+- The test sends the same booking twice with one `Idempotency-Key`; both responses must be the same `201` and only one reservation may exist. P10 ignores the header, so the retry currently receives `409 Unavailable` for Maya's own room.
+- `23505` on the idempotency-key primary key means this key has already been claimed; compare the stored request hash and return the stored reservation, or `422` if the request differs.
+- The idempotency-key row and reservation row share one PostgreSQL transaction. A rollback removes both; a commit makes both visible together.
+- Reservation inserts use a savepoint so the P09 exclusion violation (`23P01`) does not poison the outer P11 transaction.
+- Client retries use exponential backoff, full jitter and a monotonic deadline; only transient failures should be passed to the retry helper.
+
