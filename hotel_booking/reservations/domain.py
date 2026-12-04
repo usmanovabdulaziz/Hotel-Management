@@ -13,6 +13,9 @@ class DateRange:
     check_in: date
     check_out: date
 
+    def nights(self) -> int:
+        return (self.check_out - self.check_in).days
+
     def is_valid(self) -> bool:
         return self.check_out > self.check_in
 

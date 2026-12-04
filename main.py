@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import uvicorn
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import OperationalError
 
@@ -17,6 +17,8 @@ from hotel_booking.notifications.internal import (
     AfterCommitNotificationSender, EmailNotificationSender, QueuedNotificationSender,
 )
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
+from hotel_booking.payments.internal import PostgresPaymentService
+from hotel_booking.api_commit import DecisionLogUnavailable, PrepareRejected, TwoPhaseCommit
 from hotel_booking.reservations.internal import (
     InMemoryReservationStore, PostgresIdempotencyStore, PostgresReservationStore,
 )
@@ -88,12 +90,38 @@ def run_api() -> None:
         f"postgresql+psycopg://hotel:hotel@localhost:"
         f"{os.getenv('HOTEL_DB_PORT', '5432')}/hotel"
     )
-    engine = create_engine(database_url, pool_pre_ping=True)
+    engine = create_engine(database_url, pool_pre_ping=True, pool_size=5, max_overflow=5, connect_args={"connect_timeout": 2})
     replica_url = (
         f"postgresql+psycopg://hotel:hotel@localhost:"
         f"{os.getenv('HOTEL_REPLICA_PORT', '5433')}/hotel"
     )
     replica_engine = create_engine(replica_url, pool_pre_ping=True, connect_args={"connect_timeout": 2})
+    payments_url = (
+        f"postgresql+psycopg://hotel:hotel@localhost:"
+        f"{os.getenv('HOTEL_PAYMENTS_PORT', '5434')}/payments"
+    )
+    payments_engine = create_engine(
+        payments_url, pool_pre_ping=True, pool_size=5, max_overflow=5,
+        connect_args={"connect_timeout": 2},
+    )
+    # Dedicated pools are essential: COMMIT PREPARED must use a different connection
+    # from the request connection that issued PREPARE TRANSACTION.
+    hotel_commit_engine = create_engine(
+        database_url, pool_pre_ping=True, pool_size=2, max_overflow=0,
+        connect_args={"connect_timeout": 2},
+    )
+    payments_commit_engine = create_engine(
+        payments_url, pool_pre_ping=True, pool_size=2, max_overflow=0,
+        connect_args={"connect_timeout": 2},
+    )
+    coordinator = TwoPhaseCommit(hotel_commit_engine, payments_commit_engine)
+    # Safe for both fresh and existing P12 volumes; unlike init.sql this runs on upgrades too.
+    with engine.begin() as connection:
+        connection.execute(text("""CREATE TABLE IF NOT EXISTS decisions (
+            reservation_id VARCHAR(30) PRIMARY KEY,
+            decision VARCHAR(10) NOT NULL CHECK (decision IN ('commit', 'abort')),
+            decided_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"""))
     rooms = PostgresRoomCatalog(engine).all()
     email = EmailNotificationSender(
         send_seconds=float(os.getenv("HOTEL_EMAIL_SECONDS", "0"))
@@ -141,38 +169,79 @@ def run_api() -> None:
         return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
     # Each process owns its own service instance; PostgreSQL enforces the shared rule.
     def configured_unit_of_work(work):
-        """Run all request writes through one explicit PostgreSQL transaction."""
-        with Session(engine) as session:
-            transaction = session.begin()
-            postgres_store = PostgresReservationStore(session, rooms)
-            keys = PostgresIdempotencyStore(session)
+        """One request UoW; deposits enlist both databases in a 2PC transaction."""
+        with Session(engine) as hotel_session, Session(payments_engine) as payments_session:
+            hotel_transaction = hotel_session.begin()
+            payments_transaction = payments_session.begin()
+            postgres_store = PostgresReservationStore(hotel_session, rooms)
+            keys = PostgresIdempotencyStore(hotel_session)
             counting_store = CountingReservationStore(postgres_store, stats)
             after_commit = AfterCommitNotificationSender(notifications)
+            payment_service = PostgresPaymentService(payments_session)
             service = BookingService(
-                rooms, counting_store, after_commit, slow_step_seconds=slow_step
+                rooms, counting_store, after_commit, slow_step_seconds=slow_step,
+                payments=payment_service,
             )
             try:
                 answer = work(service, keys)
                 postgres_store.save_changes()
                 if isinstance(answer, Response):
-                    commit = 200 <= answer.status_code < 300
+                    should_commit = 200 <= answer.status_code < 300
                 elif isinstance(answer, bool):
-                    commit = answer
+                    should_commit = answer
                 else:
-                    commit = True
+                    should_commit = True
 
-                if commit:
-                    transaction.commit()
-                    # A confirmation enters the P10 queue only after the DB commit.
-                    after_commit.commit()
-                else:
-                    transaction.rollback()
+                if not should_commit:
+                    hotel_transaction.rollback()
+                    if payments_transaction.is_active:
+                        payments_transaction.rollback()
                     after_commit.discard()
+                    return answer
+
+                if payment_service.did_take_payment:
+                    reservation_id = getattr(answer, "body", None)
+                    # The API returns a JSONResponse; extract its id without coupling the
+                    # coordinator to FastAPI response internals beyond this boundary.
+                    import json
+                    payload = json.loads(answer.body)
+                    reservation_id = payload["id"]
+                    try:
+                        coordinator.commit(reservation_id, hotel_session, payments_session)
+                    except PrepareRejected:
+                        after_commit.discard()
+                        if hotel_transaction.is_active:
+                            hotel_transaction.rollback()
+                        if payments_transaction.is_active:
+                            payments_transaction.rollback()
+                        from fastapi.responses import JSONResponse
+                        return JSONResponse(status_code=503, media_type="application/problem+json", content={
+                            "type": "about:blank", "title": "NotBooked", "status": 503,
+                            "detail": "A database participant could not prepare; no booking or deposit was committed.",
+                        })
+                    except DecisionLogUnavailable:
+                        # Do not issue a guessed rollback: the durable decision may be unknown.
+                        after_commit.discard()
+                        from fastapi.responses import JSONResponse
+                        return JSONResponse(status_code=500, media_type="application/problem+json", content={
+                            "type": "about:blank", "title": "CommitInDoubt", "status": 500,
+                            "detail": "The decision log could not be confirmed. Inspect decisions and pg_prepared_xacts before recovery.",
+                        })
+                else:
+                    hotel_transaction.commit()
+                    if payments_transaction.is_active:
+                        payments_transaction.rollback()
+
+                after_commit.commit()
                 return answer
             except Exception:
                 after_commit.discard()
-                if transaction.is_active:
-                    transaction.rollback()
+                # Once PREPARE has happened the coordinator owns recovery; ordinary
+                # rollback is only safe while the SQL transactions remain active.
+                if hotel_transaction.is_active:
+                    hotel_transaction.rollback()
+                if payments_transaction.is_active:
+                    payments_transaction.rollback()
                 raise
 
     try:
@@ -191,6 +260,9 @@ def run_api() -> None:
         )
         redis_client.close()
         replica_engine.dispose()
+        payments_commit_engine.dispose()
+        hotel_commit_engine.dispose()
+        payments_engine.dispose()
         engine.dispose()
 
 

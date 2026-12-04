@@ -140,3 +140,12 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 A streaming replica serves reads that may be briefly stale. Writes remain on the primary. The `hotel-wrote-at` cookie routes the same client's reads to the primary for five seconds after a successful booking or cancellation. Replica connection failures fall back to the primary. Redis cache hits remain independent of the database router and can preserve a stale availability result for up to the existing 30-second TTL.
 
 A refresh without the cookie can return 404 just after a successful booking because the replica has not replayed the primary's committed WAL yet; the booking exists on the primary.
+
+
+# P12b design notes
+
+- Reservations depends on the public `PaymentService` contract, not `payments.internal`.
+- A paid booking computes `120.00 EUR × DateRange.nights()` and stages the payment in the payments DB transaction.
+- `main.py` is the composition root. `TwoPhaseCommit` prepares both sessions, writes the durable decision in the hotel DB, then commits each prepared transaction through dedicated connections.
+- Requests without a new deposit (cancellation and idempotency replay) commit only the hotel DB transaction.
+- A durable `commit` decision is never rolled back. An uncertain decision or a coordinator crash is recovered by reading `decisions` and inspecting `pg_prepared_xacts`.

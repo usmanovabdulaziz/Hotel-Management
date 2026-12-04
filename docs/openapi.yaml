@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.4.0
+  version: 1.5.0
   description: API for room availability, idempotent reservation creation, reservation lifecycle and cache statistics.
 servers:
   - url: http://localhost:5080
@@ -75,10 +75,14 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Unavailable"
+        "402":
+          $ref: "#/components/responses/DepositDeclined"
         "422":
           $ref: "#/components/responses/IdempotencyKeyReused"
         "503":
-          $ref: "#/components/responses/IdempotencyResultPending"
+          $ref: "#/components/responses/NotBooked"
+        "500":
+          $ref: "#/components/responses/CommitInDoubt"
   /reservations/{reservation_id}:
     get:
       operationId: getReservation
@@ -149,6 +153,21 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    DepositDeclined:
+      description: Guest account missing or insufficient balance; no booking or payment was committed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotBooked:
+      description: Payments database unavailable or a participant could not prepare; no booking or payment was committed.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    CommitInDoubt:
+      description: The coordinator could not confirm its durable decision; inspect prepared transactions and the decision log before recovery.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
     ValidationError:
       description: Request payload validation failed
       content:
@@ -206,6 +225,6 @@ components:
         type: { type: string }
         title:
           type: string
-          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, IdempotencyKeyReused, IdempotencyResultPending, ValidationError, InternalError]
+          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, IdempotencyKeyReused, IdempotencyResultPending, DepositDeclined, NotBooked, CommitInDoubt, ValidationError, InternalError]
         status: { type: integer }
         detail: { type: string }

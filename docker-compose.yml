@@ -4,7 +4,7 @@ services:
     image: postgres:16 # Keep the same major version as the uploaded P11 database.
     container_name: hotel-booking-db
     restart: unless-stopped
-    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -39,7 +39,7 @@ services:
             sleep 1
           done
         fi
-        exec postgres
+        exec postgres -c max_prepared_transactions=10
     ports:
       - "${HOTEL_REPLICA_PORT:-5433}:5432"
     depends_on:
@@ -53,6 +53,26 @@ services:
     volumes:
       - hotel_replica_data:/var/lib/postgresql/data
 
+  payments:
+    image: postgres:16
+    container_name: hotel-booking-payments
+    restart: unless-stopped
+    command: postgres -c max_prepared_transactions=10
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel
+    ports:
+      - "${HOTEL_PAYMENTS_PORT:-5434}:5432"
+    volumes:
+      - payments_postgres_data:/var/lib/postgresql/data
+      - ./db/payments.sql:/docker-entrypoint-initdb.d/01-payments.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotel -d payments"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   cache:
     image: redis:8
     container_name: hotel-booking-cache
@@ -63,3 +83,4 @@ services:
 volumes:
   hotel_postgres_data:
   hotel_replica_data:
+  payments_postgres_data:

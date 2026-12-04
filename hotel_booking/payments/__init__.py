@@ -1,15 +1,13 @@
-"""Payments public contract: deposit outcome and payment service promise."""
+"""Payments public contract."""
 from __future__ import annotations
-
 from decimal import Decimal
 from enum import Enum
 from typing import Protocol
 
-
 class PaymentStatus(Enum):
     PAID = "Paid"
     DECLINED = "Declined"
-
+    UNAVAILABLE = "Unavailable"
 
 class PaymentService(Protocol):
-    def take_deposit(self, reservation_id: str, amount: Decimal) -> PaymentStatus: ...
+    def take_deposit(self, reservation_id: str, guest_email: str, amount: Decimal) -> PaymentStatus: ...

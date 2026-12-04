@@ -65,3 +65,11 @@ CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx
 -- P12: retain WAL until the physical replica has received it.
 SELECT pg_create_physical_replication_slot('replica')
 WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'replica');
+
+-- P12b: durable coordinator decision log. Existing volumes also receive this via
+-- db/migrations/013_p12b_decisions.sql (apply it once if this volume predates P12b).
+CREATE TABLE IF NOT EXISTS decisions (
+    reservation_id VARCHAR(30) PRIMARY KEY,
+    decision VARCHAR(10) NOT NULL CHECK (decision IN ('commit', 'abort')),
+    decided_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

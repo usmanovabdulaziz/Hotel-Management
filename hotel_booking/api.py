@@ -12,7 +12,7 @@ from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites, Reads, with_read_header
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
-    BookingService, DateRange, Guest, IdempotencyStore, Reservation, ReservationStore,
+    BookingService, DateRange, DepositDeclined, Guest, IdempotencyStore, PaymentsUnavailable, Reservation, ReservationStore,
 )
 from hotel_booking.rooms import Room
 
@@ -95,7 +95,7 @@ def create_app(
     reads: Reads | None = None,
     own_writes: ReadYourWrites | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Hotel Booking API", version="1.4.0")
+    app = FastAPI(title="Hotel Booking API", version="1.5.0")
     if own_writes is None:
         own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc), timedelta(seconds=5))
     if reads is None:
@@ -212,7 +212,16 @@ def create_app(
                         },
                     )
 
-            result = service.reserve(Guest(request["guestName"], request["email"]), room, stay)
+            try:
+                result = service.reserve(Guest(request["guestName"], request["email"]), room, stay)
+            except DepositDeclined:
+                if idempotency_key is not None:
+                    keys.release(idempotency_key)
+                return _problem(402, "DepositDeclined", "The guest account is missing or has insufficient funds.")
+            except PaymentsUnavailable:
+                if idempotency_key is not None:
+                    keys.release(idempotency_key)
+                return _problem(503, "NotBooked", "The payments service is unavailable; no booking was made.")
             if result.outcome == "Unavailable":
                 if idempotency_key is not None:
                     keys.release(idempotency_key)

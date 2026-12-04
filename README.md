@@ -62,3 +62,26 @@ To stop containers while preserving PostgreSQL data, use `docker compose down` (
 ## P12: PostgreSQL read replica
 
 P12 adds a streaming read replica, lag measurements, `GET /reservations/{reservation_id}`, replica fallback, and a five-second read-your-writes cookie. Writes remain on the primary. See `docs/replica-lag.md` and `docs/adr-006-read-replica.md`.
+
+## P12b: two databases and two-phase commit
+
+P12b adds a PostgreSQL `payments` service on host port `5434`. A booking charges a deposit of
+120 EUR per night. The hotel reservation and payment are prepared in separate databases, a durable
+`commit`/`abort` decision is written to the hotel `decisions` table, and then both prepared
+transactions are completed.
+
+On an existing P12 checkout, keep the existing Docker volumes. Do **not** use `docker compose down -v`.
+The compose change restarts the hotel primary and replica with `max_prepared_transactions=10` while
+retaining their volumes; it creates a new payments volume and initializes the account seed data.
+
+```bash
+docker compose up -d --wait
+docker compose ps
+python -m unittest -v
+python main.py
+```
+
+The app creates the `decisions` table safely on startup, including for an existing P12 hotel volume.
+For the 2PC crash exercise, start with `HOTEL_CRASH_BETWEEN_PHASES=1 python main.py`; after recovery,
+start normally with `python main.py`. See `docs/two-databases.md`, `docs/two-phase-cost.md`, and
+`docs/adr-007-two-phase-commit.md`.
