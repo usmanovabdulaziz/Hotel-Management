@@ -60,3 +60,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 
 CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx
     ON idempotency_keys (created_at);
+
+
+-- P12: retain WAL until the physical replica has received it.
+SELECT pg_create_physical_replication_slot('replica')
+WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'replica');

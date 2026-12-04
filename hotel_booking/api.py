@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from datetime import date
 import hashlib
+from datetime import date, datetime, timedelta, timezone
 from threading import Lock
 from typing import Callable
 
-from fastapi import FastAPI, Header, Query
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites, Reads, with_read_header
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
     BookingService, DateRange, Guest, IdempotencyStore, Reservation, ReservationStore,
@@ -91,8 +92,16 @@ def create_app(
     cache: AvailabilityCache,
     stats: Stats,
     notification_counts: Callable[[], NotificationCounts] | None = None,
+    reads: Reads | None = None,
+    own_writes: ReadYourWrites | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Hotel Booking API", version="1.3.0")
+    app = FastAPI(title="Hotel Booking API", version="1.4.0")
+    if own_writes is None:
+        own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc), timedelta(seconds=5))
+    if reads is None:
+        # Backward-compatible in-memory adapter: both read targets share the same store.
+        def reads(wanted, work):
+            raise RuntimeError("A reads adapter must be configured")
 
     @app.get("/stats")
     def get_stats():
@@ -109,6 +118,7 @@ def create_app(
 
     @app.get("/rooms/availability")
     def availability(
+        request: Request,
         checkIn: date = Query(...),
         checkOut: date = Query(...),
     ):
@@ -125,8 +135,14 @@ def create_app(
             free = [room for room in rooms if room.number in available_numbers]
         else:
             stats.increment("cacheMisses")
-            free = unit_of_work(lambda service, _keys: service.find_free_rooms(stay))
+            answer = reads(own_writes.choose(request), lambda service: service.find_free_rooms(stay))
+            free = answer.result
             cache.set(checkIn, checkOut, [room.number for room in free])
+            response = JSONResponse(
+                [{"number": room.number, "type": room.type} for room in free],
+                headers={"Hotel-Read-From": answer.read_from.value},
+            )
+            return response
 
         return [{"number": room.number, "type": room.type} for room in free]
 
@@ -225,6 +241,8 @@ def create_app(
         # booking and therefore does not need another cache-version bump.
         if created_new_booking:
             cache.invalidate()
+        if answer.status_code == 201:
+            own_writes.remember(answer)
         return answer
 
     @app.delete("/reservations/{reservation_id}", status_code=204)
@@ -233,7 +251,25 @@ def create_app(
         if not cancelled:
             return _problem(404, "NotFound", "Reservation was not found.")
         cache.invalidate()
-        return Response(status_code=204)
+        answer = Response(status_code=204)
+        own_writes.remember(answer)
+        return answer
+
+    @app.get("/reservations/{reservation_id}")
+    def get_reservation(request: Request, reservation_id: str):
+        def find(service: BookingService):
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                return _problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+            return JSONResponse({
+                "id": found.id,
+                "room": found.room.number,
+                "checkIn": found.stay.check_in.isoformat(),
+                "checkOut": found.stay.check_out.isoformat(),
+                "status": found.status.value,
+            })
+
+        return with_read_header(reads(own_writes.choose(request), find))
 
     @app.get("/openapi.yaml", include_in_schema=False)
     def openapi_yaml():

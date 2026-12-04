@@ -133,3 +133,10 @@ Step 7 da `reservations/booking.py` ichiga `from hotel_booking.notifications.int
 - Reservation inserts use a savepoint so the P09 exclusion violation (`23P01`) does not poison the outer P11 transaction.
 - Client retries use exponential backoff, full jitter and a monotonic deadline; only transient failures should be passed to the retry helper.
 
+
+
+# P12 design notes
+
+A streaming replica serves reads that may be briefly stale. Writes remain on the primary. The `hotel-wrote-at` cookie routes the same client's reads to the primary for five seconds after a successful booking or cancellation. Replica connection failures fall back to the primary. Redis cache hits remain independent of the database router and can preserve a stale availability result for up to the existing 30-second TTL.
+
+A refresh without the cookie can return 404 just after a successful booking because the replica has not replayed the primary's committed WAL yet; the booking exists on the primary.

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.3.0
+  version: 1.4.0
   description: API for room availability, idempotent reservation creation, reservation lifecycle and cache statistics.
 servers:
   - url: http://localhost:5080
@@ -64,7 +64,11 @@ paths:
                 checkOut: { type: string, format: date }
       responses:
         "201":
-          description: Reservation created
+          description: Reservation created. Sets hotel-wrote-at so this client reads from the primary for five seconds.
+          headers:
+            Set-Cookie:
+              description: Read-your-writes cookie, valid for five seconds.
+              schema: { type: string, example: "hotel-wrote-at=1795759482546; max-age=5; path=/; samesite=lax; httponly" }
         "400":
           $ref: "#/components/responses/InvalidDates"
         "404":
@@ -76,6 +80,32 @@ paths:
         "503":
           $ref: "#/components/responses/IdempotencyResultPending"
   /reservations/{reservation_id}:
+    get:
+      operationId: getReservation
+      summary: Read one reservation as shown on the guest booking page
+      description: Reads from the asynchronous replica unless the same client has booked or cancelled within the last five seconds, in which case it reads from the primary. A cancelled reservation remains readable with status Cancelled.
+      parameters:
+        - name: reservation_id
+          in: path
+          required: true
+          schema: { type: string }
+          example: R101
+      responses:
+        "200":
+          description: Reservation details
+          headers:
+            Hotel-Read-From:
+              description: Database that answered this read; diagnostic only.
+              schema: { type: string, enum: [primary, replica] }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReservationDetails" }
+              example: { id: R101, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14", status: Confirmed }
+        "404":
+          description: Reservation is not present on the database that answered (a lagging replica may not have replayed it yet).
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
     delete:
       summary: Cancel a reservation
       parameters:
@@ -85,7 +115,11 @@ paths:
           schema: { type: string }
       responses:
         "204":
-          description: Reservation cancelled
+          description: Reservation cancelled. Sets hotel-wrote-at so this client reads from the primary for five seconds.
+          headers:
+            Set-Cookie:
+              description: Read-your-writes cookie, valid for five seconds.
+              schema: { type: string, example: "hotel-wrote-at=1795759482546; max-age=5; path=/; samesite=lax; httponly" }
         "404":
           $ref: "#/components/responses/NotFound"
 components:
@@ -150,6 +184,15 @@ components:
           type: integer
           minimum: 0
           description: Confirmation emails currently waiting for a worker.
+    ReservationDetails:
+      type: object
+      required: [id, room, checkIn, checkOut, status]
+      properties:
+        id: { type: string }
+        room: { type: string }
+        checkIn: { type: string, format: date }
+        checkOut: { type: string, format: date }
+        status: { type: string, enum: [Confirmed, Cancelled] }
     Room:
       type: object
       required: [number, type]

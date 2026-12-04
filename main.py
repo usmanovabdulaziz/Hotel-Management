@@ -6,11 +6,12 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import uvicorn
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
 
 from hotel_booking.notifications.internal import (
     AfterCommitNotificationSender, EmailNotificationSender, QueuedNotificationSender,
@@ -80,6 +81,7 @@ def run_api() -> None:
     from fastapi import Response
 
     from hotel_booking.api import CountingReservationStore, Stats, create_app
+    from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
     from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
 
     database_url = (
@@ -87,6 +89,11 @@ def run_api() -> None:
         f"{os.getenv('HOTEL_DB_PORT', '5432')}/hotel"
     )
     engine = create_engine(database_url, pool_pre_ping=True)
+    replica_url = (
+        f"postgresql+psycopg://hotel:hotel@localhost:"
+        f"{os.getenv('HOTEL_REPLICA_PORT', '5433')}/hotel"
+    )
+    replica_engine = create_engine(replica_url, pool_pre_ping=True, connect_args={"connect_timeout": 2})
     rooms = PostgresRoomCatalog(engine).all()
     email = EmailNotificationSender(
         send_seconds=float(os.getenv("HOTEL_EMAIL_SECONDS", "0"))
@@ -108,6 +115,30 @@ def run_api() -> None:
     cache = AvailabilityCache(RedisKeyValueStore(redis_client))
 
     slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
+    own_writes = ReadYourWrites(
+        lambda: datetime.now(timezone.utc),
+        timedelta(seconds=float(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))),
+    )
+
+    def read_on(database, work):
+        # A read has its own short-lived session and never commits application state.
+        with Session(database) as session:
+            store = PostgresReservationStore(session, rooms)
+            service = BookingService(
+                rooms, CountingReservationStore(store, stats), notifications,
+                slow_step_seconds=0,
+            )
+            return work(service)
+
+    def reads(wanted, work):
+        if wanted == ReadFrom.REPLICA:
+            try:
+                return ReadAnswer(read_on(replica_engine, work), ReadFrom.REPLICA)
+            except OperationalError as error:
+                # Only connection/query operational failures fall back; programming errors surface.
+                message = " ".join(str(getattr(error, "orig", error)).split())
+                print(f"The replica did not answer ({message}); reading from the primary.")
+        return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
     # Each process owns its own service instance; PostgreSQL enforces the shared rule.
     def configured_unit_of_work(work):
         """Run all request writes through one explicit PostgreSQL transaction."""
@@ -146,7 +177,7 @@ def run_api() -> None:
 
     try:
         uvicorn.run(
-            create_app(rooms, configured_unit_of_work, cache, stats, notifications.counts),
+            create_app(rooms, configured_unit_of_work, cache, stats, notifications.counts, reads, own_writes),
             host="localhost",
             port=int(os.getenv("HOTEL_PORT", "5080")),
         )
@@ -159,6 +190,7 @@ def run_api() -> None:
             f"accepted={counts.accepted} completed={counts.completed} queued={counts.queued}"
         )
         redis_client.close()
+        replica_engine.dispose()
         engine.dispose()
 
 

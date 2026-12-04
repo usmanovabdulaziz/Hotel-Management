@@ -57,3 +57,8 @@ Record the real average, p95 and total duration in `docs/cache-experiment.md`.
 - This P08 implementation intentionally has no Redis-down fallback.
 
 To stop containers while preserving PostgreSQL data, use `docker compose down` (not `docker compose down -v`).
+
+
+## P12: PostgreSQL read replica
+
+P12 adds a streaming read replica, lag measurements, `GET /reservations/{reservation_id}`, replica fallback, and a five-second read-your-writes cookie. Writes remain on the primary. See `docs/replica-lag.md` and `docs/adr-006-read-replica.md`.

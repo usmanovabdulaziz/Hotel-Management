@@ -158,3 +158,14 @@ Idempotency-Key: k-7f3a
 
 Use the same key only for retries of the same booking payload. Generate a new key for a new booking intention. Keys are retained for 24 hours; cleanup must not shorten that window.
 
+
+
+## P12 replica and read-your-writes checks
+
+- Confirm `pg_stat_replication` reports `streaming` and `async` on the primary.
+- Confirm `pg_is_in_recovery()` is true on the replica and a write there is rejected.
+- Record lag measurements in `docs/replica-lag.md`.
+- Book a reservation, then GET it with the cookie: expect 200 from `primary`. Clear the cookie and repeat while replay is paused: expect 404 from `replica`.
+- Resume replay and confirm the reservation becomes readable from `replica`.
+- Stop the replica: reads should fall back to `primary` and bookings should continue in asynchronous mode.
+- Restore `synchronous_standby_names` and `synchronous_commit` to defaults after the synchronous failure experiment.

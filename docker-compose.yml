@@ -1,23 +1,57 @@
-# The hotel booking app's database and cache.
+# P12: primary PostgreSQL, its streaming read replica, and Redis cache.
 services:
   db:
-    image: postgres:16
+    image: postgres:16 # Keep the same major version as the uploaded P11 database.
     container_name: hotel-booking-db
     restart: unless-stopped
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
-      POSTGRES_PASSWORD: hotel
+      POSTGRES_PASSWORD: hotel # local coursework only
     ports:
       - "${HOTEL_DB_PORT:-5432}:5432"
     volumes:
       - hotel_postgres_data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U hotel -d hotel"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
+
+  replica:
+    image: postgres:16
+    container_name: hotel-booking-replica
+    user: postgres
+    restart: unless-stopped
+    environment:
+      PGPASSWORD: hotel
+    command:
+      - bash
+      - -c
+      - |
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          until pg_basebackup -h db -U hotel -D "$$PGDATA" -R -X stream -S replica --checkpoint=fast; do
+            echo "waiting for primary..."
+            rm -rf "$$PGDATA"/*
+            sleep 1
+          done
+        fi
+        exec postgres
+    ports:
+      - "${HOTEL_REPLICA_PORT:-5433}:5432"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hotel -d hotel"]
+      interval: 2s
+      timeout: 5s
+      retries: 120
+    volumes:
+      - hotel_replica_data:/var/lib/postgresql/data
 
   cache:
     image: redis:8
@@ -28,3 +62,4 @@ services:
 
 volumes:
   hotel_postgres_data:
+  hotel_replica_data:
