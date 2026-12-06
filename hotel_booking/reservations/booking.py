@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
-from hotel_booking.payments import PaymentStatus, PaymentService
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
 
@@ -54,13 +52,11 @@ class BookingService:
         store: ReservationStore,
         notifications: NotificationSender,
         slow_step_seconds: float = 0,
-        payments: PaymentService | None = None,
     ) -> None:
         self.rooms = rooms
         self.store = store
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
-        self.payments = payments
 
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
@@ -74,18 +70,6 @@ class BookingService:
         # Deliberately configurable so the race tool can widen the check/save gap.
         time.sleep(self.slow_step_seconds)
         reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
-        if self.payments is not None:
-            amount = Decimal(stay.nights()) * Decimal("120.00")
-            try:
-                payment_status = self.payments.take_deposit(
-                    reservation.id, guest.email, amount
-                )
-            except Exception as exc:
-                raise PaymentsUnavailable() from exc
-            if payment_status == PaymentStatus.UNAVAILABLE:
-                raise PaymentsUnavailable()
-            if payment_status != PaymentStatus.PAID:
-                raise DepositDeclined()
 
         try:
             # The store is the final authority: it must reject a clash atomically.

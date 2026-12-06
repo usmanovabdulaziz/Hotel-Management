@@ -169,3 +169,11 @@ Use the same key only for retries of the same booking payload. Generate a new ke
 - Resume replay and confirm the reservation becomes readable from `replica`.
 - Stop the replica: reads should fall back to `primary` and bookings should continue in asynchronous mode.
 - Restore `synchronous_standby_names` and `synchronous_commit` to defaults after the synchronous failure experiment.
+
+## P12c — saga and offline edit checks
+
+- `POST /reservations` runs Pending hold → external card charge → Confirmed. Use an `Idempotency-Key`; a retry while the saga is unfinished returns `409 BookingInProgress` with `Retry-After: 1`.
+- `PUT /reservations/{reservation_id}/special-request` accepts `{ "text": "...", "machine": "phone", "basedOn": {"phone": 1} }`. It returns `200 Applied`, `409 VersionStale`, or `409 EditClash`; invalid/future counters return `400 InvalidRequest`.
+- `GET /reservations/{reservation_id}` now includes `specialRequest` and `version`.
+- Confirmation delivery is persisted in `outbox`, published to the Redis Stream, and deduplicated in `emails` by `note_id`.
+- The `stuck` saga in-tray is `SELECT * FROM saga_runs WHERE state NOT IN ('done','compensated')`.

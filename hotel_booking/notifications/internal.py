@@ -146,3 +146,13 @@ class QueuedNotificationSender:
                     self._completed += 1
             finally:
                 self._queue.task_done()
+
+
+class OutboxNotificationSender:
+    """Writes a confirmation into the caller's hotel transaction."""
+    def __init__(self, session) -> None:
+        from hotel_booking.notifications.outbox import PostgresOutbox
+        self._outbox = PostgresOutbox(session)
+
+    def send_confirmation(self, confirmation: Confirmation) -> None:
+        self._outbox.enqueue(confirmation)

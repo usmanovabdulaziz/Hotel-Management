@@ -94,8 +94,10 @@ def create_app(
     notification_counts: Callable[[], NotificationCounts] | None = None,
     reads: Reads | None = None,
     own_writes: ReadYourWrites | None = None,
+    version_updates: Callable[[str, str, str, dict], object] | None = None,
+    saga_booking: Callable[[dict, str | None, str], Response] | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Hotel Booking API", version="1.5.0")
+    app = FastAPI(title="Hotel Booking API", version="1.6.0")
     if own_writes is None:
         own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc), timedelta(seconds=5))
     if reads is None:
@@ -184,6 +186,13 @@ def create_app(
             request["checkIn"], request["checkOut"],
         ))
         request_hash = hashlib.md5(canonical.encode("utf-8")).hexdigest()
+        if saga_booking is not None:
+            answer = saga_booking(request, idempotency_key, request_hash)
+            if answer.status_code == 201:
+                if answer.headers.get("X-Idempotent-Replay") != "true":
+                    cache.invalidate()
+                own_writes.remember(answer)
+            return answer
         created_new_booking = False
 
         def book(service: BookingService, keys: IdempotencyStore):
@@ -276,9 +285,40 @@ def create_app(
                 "checkIn": found.stay.check_in.isoformat(),
                 "checkOut": found.stay.check_out.isoformat(),
                 "status": found.status.value,
+                "specialRequest": found.special_request,
+                "version": found.version,
             })
 
         return with_read_header(reads(own_writes.choose(request), find))
+
+    @app.put("/reservations/{reservation_id}/special-request")
+    def update_special_request(reservation_id: str, request: dict):
+        required = ("text", "machine", "basedOn")
+        if not isinstance(request, dict) or not all(key in request for key in required):
+            return _problem(400, "InvalidRequest", "text, machine and basedOn are required.")
+        if not isinstance(request["text"], str) or not isinstance(request["machine"], str) or not isinstance(request["basedOn"], dict):
+            return _problem(400, "InvalidRequest", "text and machine must be strings; basedOn must be a version object.")
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in request["basedOn"].values()):
+            return _problem(400, "InvalidRequest", "Version counters must be non-negative integers.")
+        if version_updates is None:
+            return _problem(503, "NotConfigured", "Special-request version storage is not configured.")
+        try:
+            result = version_updates(reservation_id, request["text"], request["machine"], request["basedOn"])
+        except Exception as exc:
+            from hotel_booking.reservations.versions import InvalidVersion
+            if isinstance(exc, InvalidVersion):
+                return _problem(400, "InvalidRequest", str(exc))
+            raise
+        if result is None:
+            return _problem(404, "NotFound", "Reservation was not found.")
+        outcome = getattr(result, "outcome", "")
+        if outcome == "VersionStale":
+            return JSONResponse(status_code=409, content={"title":"VersionStale", "version":result.version})
+        if outcome == "EditClash":
+            return JSONResponse(status_code=409, content={"title":"EditClash", "version":result.version})
+        answer = JSONResponse(status_code=200, content={"status":"Applied", "version":result.version})
+        own_writes.remember(answer)
+        return answer
 
     @app.get("/openapi.yaml", include_in_schema=False)
     def openapi_yaml():

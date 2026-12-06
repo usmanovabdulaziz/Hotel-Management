@@ -27,3 +27,16 @@ class PostgresRoomCatalog:
                 text("SELECT number, room_type FROM rooms ORDER BY number")
             ).mappings().all()
         return [Room(row["number"], row["room_type"]) for row in rows]
+
+class PostgresFrontDesk:
+    """Reads live room serviceability from the hotel database."""
+    def __init__(self, session): self.session=session
+    def is_in_service(self, room_number: str) -> bool:
+        from sqlalchemy import text
+        row=self.session.execute(text("SELECT in_service FROM rooms WHERE number=:room"),{"room":room_number}).first()
+        return bool(row and row[0])
+
+class InMemoryFrontDesk:
+    def __init__(self, rooms=None): self.status={room:True for room in (rooms or [])}
+    def is_in_service(self, room_number): return self.status.get(room_number,False)
+    def set_in_service(self, room_number, value): self.status[room_number]=bool(value)

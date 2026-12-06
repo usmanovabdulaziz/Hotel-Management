@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     room VARCHAR(20) NOT NULL REFERENCES rooms(number),
     check_in DATE NOT NULL,
     check_out DATE NOT NULL,
-    status VARCHAR(20) NOT NULL CHECK (status IN ('Confirmed', 'Cancelled')),
+    status VARCHAR(20) NOT NULL CHECK (status IN ('Pending', 'Confirmed', 'Cancelled')),
     CONSTRAINT valid_stay CHECK (check_out > check_in)
 );
 
@@ -33,7 +33,7 @@ SELECT setval(
     true
 );
 
--- Database-level invariant: confirmed reservations for one room may not overlap.
+-- Database-level invariant: pending holds and confirmed reservations may not overlap.
 -- If this fails on an existing database, clean up the duplicate confirmed rows first.
 DO $$
 BEGIN
@@ -45,7 +45,7 @@ BEGIN
             EXCLUDE USING gist (
                 room WITH =,
                 daterange(check_in, check_out, '[)') WITH &&
-            ) WHERE (status = 'Confirmed');
+            ) WHERE (status IN ('Pending', 'Confirmed'));
     END IF;
 END
 $$;
@@ -66,10 +66,34 @@ CREATE INDEX IF NOT EXISTS idempotency_keys_created_at_idx
 SELECT pg_create_physical_replication_slot('replica')
 WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'replica');
 
--- P12b: durable coordinator decision log. Existing volumes also receive this via
--- db/migrations/013_p12b_decisions.sql (apply it once if this volume predates P12b).
-CREATE TABLE IF NOT EXISTS decisions (
-    reservation_id VARCHAR(30) PRIMARY KEY,
-    decision VARCHAR(10) NOT NULL CHECK (decision IN ('commit', 'abort')),
-    decided_at TIMESTAMPTZ NOT NULL DEFAULT now()
+
+
+ALTER TABLE rooms ADD COLUMN IF NOT EXISTS in_service BOOLEAN NOT NULL DEFAULT true;
+
+-- P12c: durable notification outbox and offline-edit state.
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS special_request TEXT NOT NULL DEFAULT '';
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS version JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY, reservation_id VARCHAR(30) NOT NULL REFERENCES reservations(id),
+    guest_email TEXT NOT NULL, room_number VARCHAR(20) NOT NULL,
+    check_in DATE NOT NULL, check_out DATE NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), sent_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(created_at) WHERE sent_at IS NULL;
+CREATE TABLE IF NOT EXISTS emails (
+    note_id VARCHAR(30) PRIMARY KEY, guest_email TEXT NOT NULL, sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS saga_runs (
+    reservation_id VARCHAR(30) PRIMARY KEY REFERENCES reservations(id),
+    state TEXT NOT NULL CHECK (state IN ('room_reserved','charged','done','compensating','compensated','stuck')),
+    guest_email TEXT NOT NULL, room_number VARCHAR(20) NOT NULL, nights INTEGER NOT NULL,
+    amount NUMERIC(10,2) NOT NULL, charge_request TEXT NOT NULL UNIQUE,
+    refund_request TEXT NOT NULL UNIQUE, idempotency_key TEXT, detail TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE saga_runs ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+CREATE TABLE IF NOT EXISTS clashes (
+    id BIGSERIAL PRIMARY KEY, reservation_id VARCHAR(30) NOT NULL REFERENCES reservations(id),
+    machine TEXT NOT NULL, text TEXT NOT NULL, stored_text TEXT NOT NULL DEFAULT '', based_on JSONB NOT NULL, stored_version JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE NULLS NOT DISTINCT (reservation_id,machine,based_on)
 );

@@ -180,7 +180,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(201, booked.status_code)
         self.assertEqual(200, page.status_code)
         self.assertEqual({"id": "R101", "room": "R7", "checkIn": "2026-11-12",
-                          "checkOut": "2026-11-14", "status": "Confirmed"}, page.json())
+                          "checkOut": "2026-11-14", "status": "Confirmed", "specialRequest": "", "version": {}}, page.json())
         self.assertEqual(404, missing.status_code)
 
     def test_a_guest_sees_her_own_booking_while_the_replica_is_behind(self):

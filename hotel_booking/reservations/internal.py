@@ -52,7 +52,7 @@ class InMemoryReservationStore:
 
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         with self._lock:
-            return sum(1 for row in self._rows if row.blocks(room, stay))
+            return sum(1 for row in self._rows if row.status == ReservationStatus.CONFIRMED and row.room == room and row.stay.overlaps(stay))
 
 
 class PostgresReservationStore:
@@ -80,7 +80,7 @@ class PostgresReservationStore:
                 SELECT EXISTS (
                     SELECT 1 FROM reservations
                     WHERE room = :room
-                      AND status = 'Confirmed'
+                      AND status IN ('Pending','Confirmed')
                       AND check_in < :check_out
                       AND :check_in < check_out
                 )
@@ -124,7 +124,7 @@ class PostgresReservationStore:
     def find(self, reservation_id: str) -> Reservation | None:
         row = self.session.execute(
             text("""
-                SELECT id, guest_name, guest_email, room, check_in, check_out, status
+                SELECT id, guest_name, guest_email, room, check_in, check_out, status, special_request, version
                 FROM reservations WHERE id = :id
             """),
             {"id": reservation_id},
@@ -139,6 +139,8 @@ class PostgresReservationStore:
             DateRange(row["check_in"], row["check_out"]),
         )
         reservation.status = ReservationStatus(row["status"])
+        reservation.special_request = row["special_request"] or ""
+        reservation.version = dict(row["version"] or {})
         self._loaded[reservation.id] = reservation
         return reservation
 
@@ -157,8 +159,9 @@ class PostgresReservationStore:
         # of work, not this repository, decides whether that transaction commits.
         for reservation in self._loaded.values():
             self.session.execute(
-                text("UPDATE reservations SET status = :status WHERE id = :id"),
-                {"status": reservation.status.value, "id": reservation.id},
+                text("UPDATE reservations SET status = :status, special_request=:special_request, version=CAST(:version AS jsonb) WHERE id = :id"),
+                {"status": reservation.status.value, "special_request": reservation.special_request,
+                 "version": __import__("json").dumps(reservation.version), "id": reservation.id},
             )
 
 
@@ -244,3 +247,20 @@ class PostgresIdempotencyStore:
 
     def release(self, key: str) -> None:
         self.session.execute(text("DELETE FROM idempotency_keys WHERE key = :key"), {"key": key})
+
+class PostgresSagaReservationActions:
+    """Minimal reservation operations used by the saga; caller owns the transaction."""
+    def __init__(self, session, rooms):
+        self.session=session; self.rooms={room.number:room for room in rooms}
+    def hold(self, reservation_id, guest_email, room_number, stay, guest_name="Guest"):
+        from sqlalchemy import text
+        self.session.execute(text("""INSERT INTO reservations(id,guest_name,guest_email,room,check_in,check_out,status)
+          VALUES (:id,:name,:email,:room,:ci,:co,'Pending')"""),
+          {"id":reservation_id,"name":guest_name,"email":guest_email,"room":room_number,"ci":stay.check_in,"co":stay.check_out})
+    def confirm(self,reservation_id):
+        from sqlalchemy import text
+        changed=self.session.execute(text("UPDATE reservations SET status='Confirmed' WHERE id=:id AND status='Pending'"),{"id":reservation_id}).rowcount
+        if changed != 1: raise RuntimeError("reservation is not pending")
+    def release(self,reservation_id):
+        from sqlalchemy import text
+        self.session.execute(text("UPDATE reservations SET status='Cancelled' WHERE id=:id AND status IN ('Pending','Confirmed')"),{"id":reservation_id})

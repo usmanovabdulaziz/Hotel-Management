@@ -30,6 +30,7 @@ class Guest:
 
 
 class ReservationStatus(Enum):
+    PENDING = "Pending"
     CONFIRMED = "Confirmed"
     CANCELLED = "Cancelled"
 
@@ -41,10 +42,12 @@ class Reservation:
         self.room = room
         self.stay = stay
         self.status = ReservationStatus.CONFIRMED
+        self.special_request = ""
+        self.version: dict[str, int] = {}
 
     def blocks(self, room: Room, stay: DateRange) -> bool:
         return (
-            self.status == ReservationStatus.CONFIRMED
+            self.status in (ReservationStatus.PENDING, ReservationStatus.CONFIRMED)
             and self.room == room
             and self.stay.overlaps(stay)
         )

@@ -81,3 +81,39 @@
 | Response (Javob) | Tizim qidiruvlarni kamroq energiya sarflab bajaradi. |
 | Measure (O‘lchov) | Har 1 000 ta yakunlangan qidiruv uchun sarflangan energiya kamida 20% ga kamayadi. |
 | Checked in (Qayerda tekshiriladi) | P08 va P24. |
+
+## S7 · Durable notifications (Reliability)
+
+| Qism | S7 |
+|---|---|
+| Source | Process/container crash after booking commit. |
+| Stimulus | Stop the app after the outbox relay publishes a confirmation but before the email consumer ACKs it. |
+| Environment | Redis broker uses AOF; the email worker restarts with the same consumer group. |
+| Artifact | Hotel outbox, Redis Stream and `emails` idempotency ledger. |
+| Response | The pending stream entry is reclaimed and processed after restart. |
+| Measure | No accepted confirmation is lost; one `emails` row per reservation note ID. |
+| Checked in | P12c outbox crash exercise. |
+
+## S8 · Saga recovery (Consistency)
+
+| Qism | S8 |
+|---|---|
+| Source | Card company and front desk. |
+| Stimulus | Process exits after a successful charge but before the saga records the charge. |
+| Environment | The room may be withdrawn and the card may be closed before recovery. |
+| Artifact | `saga_runs`, idempotent `charges`/`refunds`, reservation status. |
+| Response | Recovery replays the same charge ID, then confirms or compensates with a refund. |
+| Measure | One charge per request ID; no pending hold remains after compensation; refused refunds are visible as `stuck`. |
+| Checked in | P12c saga crash-recovery exercise. |
+
+## S9 · Offline edit conflict (Data integrity)
+
+| Qism | S9 |
+|---|---|
+| Source | Guest phone and front-desk tablet. |
+| Stimulus | Both machines edit a special request from the same earlier version while offline. |
+| Environment | Both changes arrive after reconnecting. |
+| Artifact | Version vectors and `clashes`. |
+| Response | Neither concurrent edit silently overwrites the other; the API returns `409 EditClash`. |
+| Measure | Both edit texts and their version contexts are retained for staff review. |
+| Checked in | P12c version-vector tests and clash report. |

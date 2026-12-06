@@ -1,0 +1,5 @@
+{
+  "text": "Please add an extra bed",
+  "machine": "front-desk",
+  "basedOn": {"phone": 1}
+}

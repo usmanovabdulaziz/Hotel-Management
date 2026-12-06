@@ -4,7 +4,7 @@ services:
     image: postgres:16 # Keep the same major version as the uploaded P11 database.
     container_name: hotel-booking-db
     restart: unless-stopped
-    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB -c max_prepared_transactions=10
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_DB: hotel
       POSTGRES_USER: hotel
@@ -39,7 +39,7 @@ services:
             sleep 1
           done
         fi
-        exec postgres -c max_prepared_transactions=10
+          exec postgres -c max_prepared_transactions=10
     ports:
       - "${HOTEL_REPLICA_PORT:-5433}:5432"
     depends_on:
@@ -57,7 +57,7 @@ services:
     image: postgres:16
     container_name: hotel-booking-payments
     restart: unless-stopped
-    command: postgres -c max_prepared_transactions=10
+    command: postgres
     environment:
       POSTGRES_DB: payments
       POSTGRES_USER: hotel
@@ -80,7 +80,23 @@ services:
     ports:
       - "${HOTEL_REDIS_PORT:-6379}:6379"
 
+  broker:
+    image: redis:8
+    container_name: hotel-booking-broker
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    ports:
+      - "${HOTEL_BROKER_PORT:-6380}:6379"
+    volumes:
+      - broker_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
 volumes:
   hotel_postgres_data:
   hotel_replica_data:
+  broker_data:
   payments_postgres_data:

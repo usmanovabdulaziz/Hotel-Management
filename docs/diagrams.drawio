@@ -34,19 +34,19 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
-        <mxCell id="res" value="Reservations&lt;br&gt;&lt;br&gt;BookingService&lt;br&gt;Booking rules&lt;br&gt;&lt;br&gt;Uses public contracts" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="res" value="Reservations&lt;br&gt;&lt;br&gt;BookingService&lt;br&gt;Booking rules&lt;br&gt;&lt;br&gt;Saga orchestration + public contracts" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="390" y="300" width="300" height="150" as="geometry" />
         </mxCell>
         <mxCell id="rooms" value="Rooms&lt;br&gt;&lt;br&gt;Room&lt;br&gt;RoomCatalog" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="50" y="70" width="240" height="115" as="geometry" />
         </mxCell>
-        <mxCell id="payments" value="Payments&lt;br&gt;&lt;br&gt;PaymentStatus&lt;br&gt;PaymentService" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="payments" value="Payments&lt;br&gt;&lt;br&gt;CardCompany&lt;br&gt;Charge / Refund (idempotent)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="780" y="70" width="240" height="115" as="geometry" />
         </mxCell>
-        <mxCell id="notifications" value="Notifications&lt;br&gt;&lt;br&gt;Confirmation&lt;br&gt;NotificationSender (contract)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="notifications" value="Notifications&lt;br&gt;&lt;br&gt;Transactional Outbox&lt;br&gt;Redis Stream / Email consumer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="780" y="500" width="270" height="125" as="geometry" />
         </mxCell>
-        <mxCell id="email" value="EmailNotificationSender&lt;br&gt;&lt;br&gt;&lt;b&gt;INTERNAL&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="email" value="Outbox relay + Email consumer&lt;br&gt;&lt;br&gt;&lt;b&gt;INTERNAL&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="400" y="570" width="280" height="105" as="geometry" />
         </mxCell>
         <mxCell id="use_rooms" value="Uses" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;endArrow=block;endFill=1;strokeColor=#6c8ebf;" edge="1" parent="1" source="res" target="rooms">

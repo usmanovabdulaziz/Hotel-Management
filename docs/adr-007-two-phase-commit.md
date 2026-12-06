@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted - P12b.
+Superseded by ADR-008.
 
 ## Context
 
@@ -48,3 +48,8 @@ not, or vice versa.
   required by this exercise.
 - **Saga:** avoids holding database locks across services, but intermediate states are visible and
   compensating actions can themselves fail. It is the better fit for external payment providers.
+
+
+## Superseded
+
+P12c replaces this decision. The hotel database now owns the reservation hold and saga state; the external card company owns idempotent charge/refund requests. See [ADR-008](adr-008-outbox-saga-version-vectors.md). PostgreSQL prepared transactions are no longer part of the booking path.

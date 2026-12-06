@@ -149,3 +149,13 @@ A refresh without the cookie can return 404 just after a successful booking beca
 - `main.py` is the composition root. `TwoPhaseCommit` prepares both sessions, writes the durable decision in the hotel DB, then commits each prepared transaction through dedicated connections.
 - Requests without a new deposit (cancellation and idempotency replay) commit only the hotel DB transaction.
 - A durable `commit` decision is never rolled back. An uncertain decision or a coordinator crash is recovered by reading `decisions` and inspecting `pg_prepared_xacts`.
+
+
+# P12c design notes
+
+- **Room exclusivity:** the hotel database exclusion constraint covers both `Pending` and `Confirmed`; a pending saga hold blocks another guest from taking the room.
+- **Booking plus external deposit:** a saga is used because a card company cannot join PostgreSQL two-phase commit. The workflow holds the room, charges with a stable request ID, then confirms. A failed later step is compensated with a refund, not a database rollback.
+- **Confirmation email:** the booking transaction inserts an outbox row. A relay publishes to a durable Redis Stream; the consumer records a unique note ID so redelivery does not create a duplicate email record. Delivery is at-least-once at the broker boundary.
+- **Cancellation:** one hotel-database status change; the P12b rule remains that cancellation does not refund the deposit.
+- **Offline special requests:** version vectors distinguish a stale edit from a causally newer edit and a concurrent clash. A clash is preserved for staff review rather than silently overwriting either edit.
+- If the hotel kept its own money and no external card company existed, the deposit debit and reservation could be committed together inside the hotel database transaction; the cross-system saga would no longer be needed.

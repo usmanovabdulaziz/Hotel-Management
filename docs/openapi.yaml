@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Hotel Booking API
-  version: 1.5.0
-  description: API for room availability, idempotent reservation creation, reservation lifecycle and cache statistics.
+  version: 1.6.0
+  description: API for room availability, saga-based idempotent reservations, reservation lifecycle, durable notifications and offline special-request edits.
 servers:
   - url: http://localhost:5080
 paths:
@@ -73,16 +73,43 @@ paths:
           $ref: "#/components/responses/InvalidDates"
         "404":
           $ref: "#/components/responses/NotFound"
-        "409":
-          $ref: "#/components/responses/Unavailable"
         "402":
           $ref: "#/components/responses/DepositDeclined"
         "422":
           $ref: "#/components/responses/IdempotencyKeyReused"
+        "409":
+          description: Unavailable or BookingInProgress; retry an in-progress saga with the same idempotency key.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
         "503":
-          $ref: "#/components/responses/NotBooked"
-        "500":
-          $ref: "#/components/responses/CommitInDoubt"
+          $ref: "#/components/responses/PaymentsUnavailable"
+  /reservations/{reservation_id}/special-request:
+    put:
+      summary: Apply an offline special-request edit using a version vector
+      parameters:
+        - name: reservation_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, machine, basedOn]
+              properties:
+                text: { type: string }
+                machine: { type: string, minLength: 1 }
+                basedOn:
+                  type: object
+                  additionalProperties: { type: integer, minimum: 0 }
+      responses:
+        "200": { description: Special request applied with the advanced version vector. }
+        "400": { description: Invalid request or a machine claims a future own counter. }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: VersionStale or EditClash; concurrent edits are preserved for review. }
   /reservations/{reservation_id}:
     get:
       operationId: getReservation
@@ -148,8 +175,8 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
-    IdempotencyResultPending:
-      description: The original request has not finished; retry with the same key.
+    BookingInProgress:
+      description: The saga is unfinished; retry with the same idempotency key after Retry-After.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -158,13 +185,18 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
-    NotBooked:
-      description: Payments database unavailable or a participant could not prepare; no booking or payment was committed.
+    DepositUnconfirmed:
+      description: Compensation is pending or a refund was refused; inspect the saga in-tray.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
-    CommitInDoubt:
-      description: The coordinator could not confirm its durable decision; inspect prepared transactions and the decision log before recovery.
+    RoomWithdrawn:
+      description: Room withdrawn after charge; deposit was refunded.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    PaymentsUnavailable:
+      description: Card company unavailable; the saga is compensating or will be resumed during recovery.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -181,37 +213,25 @@ components:
   schemas:
     Stats:
       type: object
-      required: [searches, databaseQueries, cacheHits, cacheMisses, notificationsAccepted, notificationsRejected, notificationsCompleted, notificationsQueued]
+      required: [searches, databaseQueries, cacheHits, cacheMisses]
       properties:
         searches: { type: integer, minimum: 0 }
         databaseQueries: { type: integer, minimum: 0 }
         cacheHits: { type: integer, minimum: 0 }
         cacheMisses: { type: integer, minimum: 0 }
-        notificationsAccepted:
-          type: integer
-          minimum: 0
-          description: Confirmation emails accepted by the in-memory queue.
-        notificationsRejected:
-          type: integer
-          minimum: 0
-          description: Confirmation emails refused because the queue was full; the booking still succeeded.
-        notificationsCompleted:
-          type: integer
-          minimum: 0
-          description: Confirmation emails successfully sent by a worker.
-        notificationsQueued:
-          type: integer
-          minimum: 0
-          description: Confirmation emails currently waiting for a worker.
     ReservationDetails:
       type: object
-      required: [id, room, checkIn, checkOut, status]
+      required: [id, room, checkIn, checkOut, status, specialRequest, version]
       properties:
         id: { type: string }
         room: { type: string }
         checkIn: { type: string, format: date }
         checkOut: { type: string, format: date }
-        status: { type: string, enum: [Confirmed, Cancelled] }
+        status: { type: string, enum: [Pending, Confirmed, Cancelled] }
+        specialRequest: { type: string }
+        version:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
     Room:
       type: object
       required: [number, type]
@@ -225,6 +245,6 @@ components:
         type: { type: string }
         title:
           type: string
-          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, IdempotencyKeyReused, IdempotencyResultPending, DepositDeclined, NotBooked, CommitInDoubt, ValidationError, InternalError]
+          enum: [InvalidRequest, InvalidDates, Unavailable, NotFound, IdempotencyKeyReused, BookingInProgress, DepositDeclined, DepositUnconfirmed, VersionStale, EditClash, RoomWithdrawn, PaymentsUnavailable, ValidationError, InternalError]
         status: { type: integer }
         detail: { type: string }
